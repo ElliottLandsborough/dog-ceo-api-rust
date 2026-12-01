@@ -7,6 +7,23 @@
 Run all commands from:
 `/Users/elliott/projects/dog-ceo-api-rust`
 
+## Multi-Breed Sub-Breed Endpoint
+
+`GET /breeds/list/subbreeds` returns the sub-breed list for each requested main
+breed. Pass breeds as repeated query parameters:
+
+```bash
+curl --get \
+  --data-urlencode 'breeds=bulldog' \
+  --data-urlencode 'breeds=retriever' \
+  'https://dog.ceo/api/breeds/list/subbreeds'
+```
+
+The JSON response maps each breed name to its sub-breed array. Breeds without
+sub-breeds have an empty array. Missing or empty breed values return `400`;
+invalid or unknown breed names return `404`. Requests are limited to 256 breed
+values and a 32 KiB query string.
+
 ## Dev Flow
 
 This is the local development loop for code and quick checks.

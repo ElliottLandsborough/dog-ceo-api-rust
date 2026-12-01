@@ -27,6 +27,8 @@ type UrlId = usize;
 const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
 const DEFAULT_PORT: u16 = 3000;
 const MAX_RANDOM_IMAGES_PER_REQUEST: usize = 1_000;
+const MAX_MULTI_BREED_QUERY_BYTES: usize = 32 * 1024;
+const MAX_MULTI_BREED_VALUES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestImage {
@@ -159,6 +161,19 @@ struct BreedMapRefResponse<'a> {
 }
 
 #[derive(Serialize)]
+struct SubBreedsByBreedResponse<'a> {
+    message: BTreeMap<String, &'a [String]>,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct MultiBreedErrorResponse {
+    status: &'static str,
+    message: String,
+    code: u16,
+}
+
+#[derive(Serialize)]
 struct BreedListRefResponse<'a> {
     message: &'a BTreeMap<String, Vec<String>>,
     status: &'static str,
@@ -268,6 +283,105 @@ async fn list_all_breeds(State(state): State<Arc<AppState>>) -> Response {
 /// Returns the cached JSON list of main breeds.
 async fn list_main_breeds(State(state): State<Arc<AppState>>) -> Response {
     cached_json_response(&state.list_main_breeds_json)
+}
+
+/// Lists sub-breeds for multiple main breeds.
+///
+/// Pass the array as repeated query parameters, e.g. `?breeds=bulldog&breeds=retriever`.
+///
+/// The route follows the `/breeds/list/...` collection endpoint namespace.
+/// Requests are limited to 256 breed values and 32 KiB of total query data.
+async fn list_multiple_sub_breeds(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    let breeds = match parse_multiple_breeds_query(request.uri().query()) {
+        Ok(breeds) => breeds,
+        Err(message) => {
+            return multi_breed_error(StatusCode::BAD_REQUEST, message.to_string()).into_response();
+        }
+    };
+    if breeds.is_empty() || breeds.iter().any(String::is_empty) {
+        return multi_breed_error(
+            StatusCode::BAD_REQUEST,
+            "Query parameter 'breeds' is required and each value must be nonempty".to_string(),
+        )
+        .into_response();
+    }
+
+    match collect_sub_breeds(&state.breeds_lookup, &breeds) {
+        Ok(message) => Json(SubBreedsByBreedResponse {
+            message,
+            status: "success",
+        })
+        .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Reads repeated `breeds` values from a URL-encoded query string.
+fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<String>, &'static str> {
+    let Some(query) = query else {
+        return Ok(Vec::new());
+    };
+    if query.len() > MAX_MULTI_BREED_QUERY_BYTES {
+        return Err("The query string exceeds the 32768-byte limit");
+    }
+
+    let mut breeds = Vec::new();
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if key != "breeds" {
+            continue;
+        }
+        if breeds.len() == MAX_MULTI_BREED_VALUES {
+            return Err("A maximum of 256 breed values may be requested");
+        }
+        breeds.push(value.into_owned());
+    }
+
+    Ok(breeds)
+}
+
+/// Resolves each requested breed to its sub-breeds, failing the entire request on invalid input.
+fn collect_sub_breeds<'a>(
+    breeds_lookup: &'a FastMap<String, Vec<String>>,
+    breeds: &[String],
+) -> Result<BTreeMap<String, &'a [String]>, (StatusCode, Json<MultiBreedErrorResponse>)> {
+    let mut message = BTreeMap::new();
+
+    for breed in breeds {
+        let Some(normalized) = normalize_breed_segment(breed) else {
+            return Err(multi_breed_error(
+                StatusCode::NOT_FOUND,
+                format!("Breed '{breed}' not found (main breed does not exist or is invalid)"),
+            ));
+        };
+        let Some(sub_breeds) = breeds_lookup.get(normalized.as_ref()) else {
+            return Err(multi_breed_error(
+                StatusCode::NOT_FOUND,
+                format!("Breed '{breed}' not found (main breed does not exist or is invalid)"),
+            ));
+        };
+
+        message.insert(normalized.into_owned(), sub_breeds.as_slice());
+    }
+
+    Ok(message)
+}
+
+/// Creates the JSON error response for a multi-breed query.
+fn multi_breed_error(
+    status: StatusCode,
+    message: String,
+) -> (StatusCode, Json<MultiBreedErrorResponse>) {
+    (
+        status,
+        Json(MultiBreedErrorResponse {
+            status: "error",
+            message,
+            code: status.as_u16(),
+        }),
+    )
 }
 
 /// Returns one uniformly selected main breed, or an error if none are loaded.
@@ -922,6 +1036,7 @@ async fn run_server() {
             "/breeds/list/all/random/{count}",
             get(random_all_breeds_count),
         )
+        .route("/breeds/list/subbreeds", get(list_multiple_sub_breeds))
         .route("/breeds/image/random/{count}", get(random_images))
         .route("/breeds/image/random", get(random_image))
         .route("/breeds/list/all", get(list_all_breeds))
@@ -1022,6 +1137,202 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multi_breed_test_state() -> Arc<AppState> {
+        let mut breeds_lookup = FastMap::default();
+        breeds_lookup.insert(
+            "bulldog".to_string(),
+            vec!["boston".to_string(), "english".to_string()],
+        );
+        breeds_lookup.insert(
+            "retriever".to_string(),
+            vec!["golden".to_string(), "curly".to_string()],
+        );
+        breeds_lookup.insert("beagle".to_string(), Vec::new());
+
+        Arc::new(AppState {
+            urls: Vec::new(),
+            breeds_lookup,
+            main_breeds: Vec::new(),
+            breed_index: FastMap::default(),
+            main_breed_images: Vec::new(),
+            sub_breed_images: FastMap::default(),
+            list_all_breeds_json: Bytes::new(),
+            list_main_breeds_json: Bytes::new(),
+        })
+    }
+
+    fn multi_breed_request(uri: &str) -> Request {
+        Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn multi_breeds_query_accepts_repeated_breed_parameters() {
+        assert_eq!(
+            parse_multiple_breeds_query(Some("breeds=bulldog&ignored=value&breeds=retriever"))
+                .unwrap(),
+            vec!["bulldog".to_string(), "retriever".to_string()]
+        );
+        assert_eq!(
+            parse_multiple_breeds_query(Some("breeds=%62ulldog")).unwrap(),
+            vec!["bulldog".to_string()]
+        );
+        assert_eq!(
+            parse_multiple_breeds_query(Some("breeds=%ZZ")).unwrap(),
+            vec!["%ZZ".to_string()]
+        );
+    }
+
+    #[test]
+    fn multi_breeds_query_limits_value_count_and_total_length() {
+        let at_value_limit = format!(
+            "{}breeds=beagle",
+            "breeds=beagle&".repeat(MAX_MULTI_BREED_VALUES - 1)
+        );
+        assert_eq!(
+            parse_multiple_breeds_query(Some(&at_value_limit))
+                .unwrap()
+                .len(),
+            MAX_MULTI_BREED_VALUES
+        );
+
+        let too_many = format!(
+            "{}breeds=beagle",
+            "breeds=beagle&".repeat(MAX_MULTI_BREED_VALUES)
+        );
+        assert_eq!(
+            parse_multiple_breeds_query(Some(&too_many)),
+            Err("A maximum of 256 breed values may be requested")
+        );
+
+        let at_length_limit = format!("x={}", "x".repeat(MAX_MULTI_BREED_QUERY_BYTES - 2));
+        assert_eq!(at_length_limit.len(), MAX_MULTI_BREED_QUERY_BYTES);
+        assert!(parse_multiple_breeds_query(Some(&at_length_limit)).is_ok());
+
+        let too_long = format!("x={}", "x".repeat(MAX_MULTI_BREED_QUERY_BYTES - 1));
+        assert_eq!(
+            parse_multiple_breeds_query(Some(&too_long)),
+            Err("The query string exceeds the 32768-byte limit")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_returns_each_requested_breed() {
+        let response = list_multiple_sub_breeds(
+            State(multi_breed_test_state()),
+            multi_breed_request("/breeds/list/subbreeds?breeds=BULLDOG&breeds=beagle"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["status"], "success");
+        assert_eq!(
+            body["message"]["bulldog"],
+            serde_json::json!(["boston", "english"])
+        );
+        assert_eq!(body["message"]["beagle"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_rejects_an_invalid_breed() {
+        let response = list_multiple_sub_breeds(
+            State(multi_breed_test_state()),
+            multi_breed_request("/breeds/list/subbreeds?breeds=bulldog&breeds=notabreed"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response_json(response).await;
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], 404);
+        assert!(body["message"].as_str().unwrap().contains("notabreed"));
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_rejects_malformed_breed_names() {
+        let invalid_values = [
+            "bad-name".to_string(),
+            "hound123".to_string(),
+            "%00".to_string(),
+            "%F0%9F%92%A5".to_string(),
+            "a".repeat(MAX_BREED_SEGMENT_LEN + 1),
+        ];
+
+        for value in invalid_values {
+            let uri = format!("/breeds/list/subbreeds?breeds={value}");
+            let response = list_multiple_sub_breeds(
+                State(multi_breed_test_state()),
+                multi_breed_request(&uri),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{value}");
+            let body = response_json(response).await;
+            assert_eq!(body["status"], "error");
+            assert!(body["message"].as_str().unwrap().contains("does not exist"));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_requires_at_least_one_breed() {
+        let response = list_multiple_sub_breeds(
+            State(multi_breed_test_state()),
+            multi_breed_request("/breeds/list/subbreeds"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(response).await;
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], 400);
+        assert!(body["message"].as_str().unwrap().contains("breeds"));
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_rejects_empty_or_wrong_case_parameters() {
+        for uri in [
+            "/breeds/list/subbreeds?breeds=",
+            "/breeds/list/subbreeds?breeds=&breeds=bulldog",
+            "/breeds/list/subbreeds?BREEDS=bulldog",
+        ] {
+            let response =
+                list_multiple_sub_breeds(State(multi_breed_test_state()), multi_breed_request(uri))
+                    .await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = response_json(response).await;
+            assert_eq!(body["status"], "error");
+            assert_eq!(body["code"], 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_rejects_too_many_values() {
+        let query = format!(
+            "{}breeds=beagle",
+            "breeds=beagle&".repeat(MAX_MULTI_BREED_VALUES)
+        );
+        let uri = format!("/breeds/list/subbreeds?{query}");
+        let response =
+            list_multiple_sub_breeds(State(multi_breed_test_state()), multi_breed_request(&uri))
+                .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], 400);
+        assert!(body["message"].as_str().unwrap().contains("256"));
+    }
 
     /// Covers valid counts and inputs that must fall back to one.
     #[test]
@@ -1157,6 +1468,12 @@ mod tests {
         assert_eq!(normalize_breed_segment("hound").as_deref(), Some("hound"));
         assert_eq!(normalize_breed_segment("HOUND").as_deref(), Some("hound"));
         assert_eq!(normalize_breed_segment("German").as_deref(), Some("german"));
+
+        let maximum_length = "a".repeat(MAX_BREED_SEGMENT_LEN);
+        assert_eq!(
+            normalize_breed_segment(&maximum_length).as_deref(),
+            Some(maximum_length.as_str())
+        );
     }
 
     /// Accepts valid breed folders and rejects names incompatible with route segments.
