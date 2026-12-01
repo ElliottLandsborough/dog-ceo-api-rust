@@ -659,39 +659,39 @@ async fn random_sub_breed_images_endpoint(
 async fn breed_info_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<RandomImageResponse>, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return main_breed_not_found();
     };
 
     if state.breeds_lookup.contains_key(breed.as_ref()) {
-        return Err(breed_info_not_found());
+        return breed_info_not_found();
     }
 
-    Err(main_breed_not_found())
+    main_breed_not_found()
 }
 
 /// Validates a main-breed/sub-breed pair and reports that metadata is unavailable.
 async fn sub_breed_info_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<RandomImageResponse>, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return main_breed_not_found();
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found());
+        return sub_breed_not_found();
     };
 
     let Some(sub_breeds) = state.breeds_lookup.get(breed.as_ref()) else {
-        return Err(main_breed_not_found());
+        return main_breed_not_found();
     };
 
     if !sub_breeds.iter().any(|s| s == sub_breed.as_ref()) {
-        return Err(sub_breed_not_found());
+        return sub_breed_not_found();
     }
 
-    Err(breed_info_not_found())
+    breed_info_not_found()
 }
 
 /// Converts a manifest path string into its public Dog CEO image URL.
