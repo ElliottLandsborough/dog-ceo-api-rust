@@ -15,7 +15,6 @@ use axum::{
 };
 use serde::Serialize;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,10 +29,6 @@ const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
 const MAX_COUNT_INPUT_LEN: usize = 32;
 const DEFAULT_PORT: u16 = 3000;
 
-thread_local! {
-    static FAST_RNG: RefCell<fastrand::Rng> = RefCell::new(fastrand::Rng::new());
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestImage {
     url: String,
@@ -41,23 +36,20 @@ struct ManifestImage {
     sub_breed: Option<String>,
 }
 
-/// Runs a random operation with this thread's reusable RNG.
-///
-/// Keeping the generator thread-local avoids sharing it across request workers.
-fn with_fast_rng<T>(f: impl FnOnce(&mut fastrand::Rng) -> T) -> T {
-    FAST_RNG.with(|rng| {
-        let mut rng = rng.borrow_mut();
-        f(&mut rng)
-    })
-}
-
 /// Returns a reference to a uniformly selected item, or `None` for an empty slice.
 fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     if items.is_empty() {
         None
     } else {
-        with_fast_rng(|rng| Some(&items[rng.usize(..items.len())]))
+        Some(&items[fastrand::usize(..items.len())])
     }
+}
+
+/// Chooses a unique subset and randomizes its order.
+fn choose_multiple_shuffled<I: IntoIterator>(source: I, amount: usize) -> Vec<I::Item> {
+    let mut selected = fastrand::choose_multiple(source, amount);
+    fastrand::shuffle(&mut selected);
+    selected
 }
 
 /// Parses the NUL-delimited manifest, keeping only JPG files inside nonempty breed folders.
@@ -239,9 +231,8 @@ fn sample_breed_images<'a>(
 async fn random_images(Path(count): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let count = parse_count_or_default_one(&count);
     let capped = count.min(1_000).min(state.urls.len());
-    let urls = with_fast_rng(|rng| {
-        sample_breed_images(rng, &state.main_breed_images, &state.urls, capped)
-    });
+    let mut rng = fastrand::Rng::new();
+    let urls = sample_breed_images(&mut rng, &state.main_breed_images, &state.urls, capped);
 
     Json(RandomImagesPickedRefResponse {
         message: urls,
@@ -297,9 +288,7 @@ async fn random_main_breeds(
             .map(|s| vec![s.as_str()])
             .unwrap_or_default()
     } else {
-        with_fast_rng(|rng| {
-            rng.choose_multiple(state.main_breeds.iter().map(String::as_str), capped)
-        })
+        choose_multiple_shuffled(state.main_breeds.iter().map(String::as_str), capped)
     };
 
     Json(RandomImagesPickedRefResponse {
@@ -339,9 +328,7 @@ async fn random_all_breeds_count(
     let selected = if capped == 0 {
         Vec::new()
     } else {
-        with_fast_rng(|rng| {
-            rng.choose_multiple(state.main_breeds.iter().map(String::as_str), capped)
-        })
+        fastrand::choose_multiple(state.main_breeds.iter().map(String::as_str), capped)
     };
 
     let mut message: BTreeMap<&str, &[String]> = BTreeMap::new();
@@ -450,12 +437,10 @@ async fn random_breed_images_endpoint(
                     .map(|&i| vec![state.urls[i].as_str()])
                     .unwrap_or_default()
             } else {
-                with_fast_rng(|rng| {
-                    rng.choose_multiple(images.iter().copied(), capped)
-                        .into_iter()
-                        .map(|i| state.urls[i].as_str())
-                        .collect()
-                })
+                choose_multiple_shuffled(images.iter().copied(), capped)
+                    .into_iter()
+                    .map(|i| state.urls[i].as_str())
+                    .collect()
             };
 
             Ok(Json(RandomImagesPickedRefResponse {
@@ -530,9 +515,7 @@ async fn random_sub_breeds_endpoint(
                     .map(|s| vec![s.as_str()])
                     .unwrap_or_default()
             } else {
-                with_fast_rng(|rng| {
-                    rng.choose_multiple(sub_breeds.iter().map(String::as_str), capped)
-                })
+                choose_multiple_shuffled(sub_breeds.iter().map(String::as_str), capped)
             };
 
             Ok(Json(RandomImagesPickedRefResponse {
@@ -636,12 +619,10 @@ async fn random_sub_breed_images_endpoint(
                     .map(|&i| vec![state.urls[i].as_str()])
                     .unwrap_or_default()
             } else {
-                with_fast_rng(|rng| {
-                    rng.choose_multiple(images.iter().copied(), capped)
-                        .into_iter()
-                        .map(|i| state.urls[i].as_str())
-                        .collect()
-                })
+                choose_multiple_shuffled(images.iter().copied(), capped)
+                    .into_iter()
+                    .map(|i| state.urls[i].as_str())
+                    .collect()
             };
 
             Ok(Json(RandomImagesPickedRefResponse {
@@ -1125,6 +1106,21 @@ mod tests {
         assert_eq!(
             selected.iter().collect::<BTreeSet<_>>().len(),
             selected.len()
+        );
+    }
+
+    /// Full-list samples keep every item but do not preserve the source order.
+    #[test]
+    fn choose_multiple_shuffled_randomizes_full_list() {
+        let input: Vec<_> = (0..8).collect();
+        fastrand::seed(42);
+
+        let selected = choose_multiple_shuffled(input.iter().copied(), input.len());
+
+        assert_ne!(selected, input);
+        assert_eq!(
+            selected.iter().collect::<BTreeSet<_>>(),
+            input.iter().collect::<BTreeSet<_>>()
         );
     }
 
