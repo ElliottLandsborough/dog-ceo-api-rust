@@ -2,7 +2,7 @@ ARG PREPARED_IMAGES_IMAGE=dog-ceo-images-prep:latest
 FROM ${PREPARED_IMAGES_IMAGE} AS prepared-images
 
 # Stage 2: Build the Rust binary
-FROM rust:bookworm AS rust-builder
+FROM rust:trixie AS rust-builder
 
 # Avoid prompts from apt
 ENV DEBIAN_FRONTEND=noninteractive
