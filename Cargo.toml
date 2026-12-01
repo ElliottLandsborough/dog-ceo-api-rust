@@ -4,7 +4,7 @@ version = "0.1.2"
 edition = "2024"
 
 [dependencies]
-ahash = "0.8"
+ahash = "0.8.15"
 axum = "0.8"
 fastrand = "2"
 rand = { version = "0.10.4", features = ["std_rng"] }
