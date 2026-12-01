@@ -24,6 +24,18 @@ sub-breeds have an empty array. Missing or empty breed values return `400`;
 invalid or unknown breed names return `404`. Requests are limited to 256 breed
 values and a 32 KiB query string.
 
+Example response:
+
+```json
+{
+  "message": {
+    "bulldog": ["boston", "english", "french"],
+    "beagle": []
+  },
+  "status": "success"
+}
+```
+
 ## Dev Flow
 
 This is the local development loop for code and quick checks.
