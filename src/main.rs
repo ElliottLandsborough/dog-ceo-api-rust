@@ -31,6 +31,7 @@ type UrlId = usize;
 // Embedded at compile time. File is no longer needed at runtime.
 const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
 const MAX_COUNT_INPUT_LEN: usize = 32;
+const DEFAULT_PORT: u16 = 3000;
 
 thread_local! {
     static FAST_RNG: RefCell<SmallRng> = RefCell::new(rand::make_rng());
@@ -823,6 +824,19 @@ fn parse_sub_breed_random_count(value: &str) -> usize {
     }
 }
 
+/// Parses a configured TCP port, rejecting zero and values outside the valid port range.
+fn parse_port(value: &str) -> Result<u16, &'static str> {
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| "PORT must be an integer between 1 and 65535")?;
+
+    if port == 0 {
+        return Err("PORT must be an integer between 1 and 65535");
+    }
+
+    Ok(port)
+}
+
 /// Accepts ASCII letters only and returns a lowercase value, borrowing when already lowercase.
 fn normalize_breed_segment(input: &str) -> Option<Cow<'_, str>> {
     if input.is_empty() || input.len() > MAX_BREED_SEGMENT_LEN {
@@ -945,6 +959,18 @@ mod tests {
 
         let huge = "9".repeat(500);
         assert_eq!(parse_sub_breed_random_count(&huge), 1);
+    }
+
+    /// Accepts valid TCP ports and rejects empty, zero, malformed, or out-of-range values.
+    #[test]
+    fn parse_port_behaves_as_expected() {
+        assert_eq!(parse_port("1"), Ok(1));
+        assert_eq!(parse_port("3000"), Ok(3000));
+        assert_eq!(parse_port("65535"), Ok(65535));
+        assert!(parse_port("").is_err());
+        assert!(parse_port("0").is_err());
+        assert!(parse_port("65536").is_err());
+        assert!(parse_port("abc").is_err());
     }
 
     /// Verifies that alphabetic breed segments are accepted and lowercased.
@@ -1138,7 +1164,7 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Loads image and breed data, builds the router, and serves requests on port 3000.
+/// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
     let manifest_paths = parse_manifest(MANIFEST_BYTES);
     let urls: Vec<String> = manifest_paths.iter().map(to_public_url).collect();
@@ -1226,11 +1252,16 @@ async fn run_server() {
         .layer(middleware::from_fn(cache_control_middleware))
         .with_state(Arc::new(state));
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
+    let port = match std::env::var("PORT") {
+        Ok(value) => parse_port(&value).unwrap_or_else(|error| panic!("{error}")),
+        Err(std::env::VarError::NotPresent) => DEFAULT_PORT,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("PORT must be valid UTF-8"),
+    };
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .expect("failed to bind server");
 
-    println!("Listening on http://0.0.0.0:3000");
+    println!("Listening on http://0.0.0.0:{port}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

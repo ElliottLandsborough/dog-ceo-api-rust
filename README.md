@@ -108,7 +108,14 @@ Default: `linux/amd64,linux/arm64`
 3. `REMOTE_PLATFORM`
 Default: `linux/amd64`
 
-4. `LOCAL_PLATFORM`
+4. `HOST_PORT`
+Default: `10081`. Host-side port published for the API container.
+
+5. `CONTAINER_PORT`
+Default: `3000`. Used for the API container's internal port mapping and passed
+to the server as `PORT`.
+
+6. `LOCAL_PLATFORM`
 Default: `linux/arm64`
 
 [![dog.ceo](https://badge.uptimerobot.com/psp/b32358a0a8b111f3e775ba869029db53.svg?style=logo&theme=dark)](https://stats.uptimerobot.com/70H4CPut5F?utm_source=status_badge&utm_medium=referral)

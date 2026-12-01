@@ -23,7 +23,7 @@ REMOTE_ENGINE ?= podman
 REMOTE_BASE_DIR ?= /home/$(REMOTE_SSH_USER)/dog-ceo-api-rust
 APP_BASENAME ?= dog_ceo_api_rust
 IMAGES_CONTAINER_NAME ?= dog_ceo_api_images
-HOST_PORTS ?= 10081
+HOST_PORT ?= 10081
 CONTAINER_PORT ?= 3000
 IMAGES_HOST_PORT ?= 10080
 IMAGES_CONTAINER_PORT ?= 8080
@@ -60,8 +60,8 @@ help:
 	@echo "  make upload-r2             - mirror processed JPG files to Cloudflare R2"
 	@echo "  make save-image            - save both runtime and images images to tar files"
 	@echo "  make send-image            - upload both image tar files to remote host"
-	@echo "  make run-remote            - run API containers bound to localhost for nginx proxy"
-	@echo "  make run-remote-static     - run static files container bound to localhost:$(IMAGES_HOST_PORT)"
+	@echo "  make run-remote            - run API container published on host port $(HOST_PORT)"
+	@echo "  make run-remote-static     - run static files container published on host port $(IMAGES_HOST_PORT)"
 	@echo "  make run-remote-images     - alias for run-remote-static"
 	@echo "  make deploy-to-production  - test, build, ship, and run both runtime and images containers"
 	@echo "  make deploy-to-host HOST=x - ship + run existing tars on a single host (ssh alias)"
@@ -73,6 +73,8 @@ help:
 	@echo "  REMOTE_SSH_USER=$(REMOTE_SSH_USER)"
 	@echo "  REMOTE_ENGINE=$(REMOTE_ENGINE)"
 	@echo "  LOCAL_PLATFORM=$(LOCAL_PLATFORM)"
+	@echo "  HOST_PORT=$(HOST_PORT)"
+	@echo "  CONTAINER_PORT=$(CONTAINER_PORT)"
 	@echo "  REMOTE_TMPFS=$(REMOTE_TMPFS)"
 	@echo "  REMOTE_EXTRA_RUN_ARGS=$(REMOTE_EXTRA_RUN_ARGS)"
 	@echo "  PREPARED_IMAGES_IMAGE=$(PREPARED_IMAGES_IMAGE)"
@@ -192,17 +194,17 @@ delete-local-tars:
 run-remote:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) load -i $(REMOTE_BASE_DIR)/$(RUNTIME_IMAGE_TAR)"
 	ssh $(REMOTE_CONN) 'set -euo pipefail; \
-	i=1; for port in $(HOST_PORTS); do \
-		name=$(APP_BASENAME)_$$i; \
-		$(REMOTE_ENGINE) rm -f "$$name" >/dev/null 2>&1 || true; \
-		i=$$((i+1)); \
-	done; \
-	i=1; for port in $(HOST_PORTS); do \
-		name=$(APP_BASENAME)_$$i; \
-		$(REMOTE_ENGINE) run -d --restart unless-stopped --read-only --tmpfs $(REMOTE_TMPFS) --platform $(REMOTE_PLATFORM) -p $$port:$(CONTAINER_PORT) $(REMOTE_EXTRA_RUN_ARGS) --name $$name $(RUNTIME_IMAGE_NAME); \
-		i=$$((i+1)); \
-	done'
-	ssh $(REMOTE_CONN) 'set -euo pipefail; uid=$$(id -u); export XDG_RUNTIME_DIR="/run/user/$$uid"; export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$$uid/bus"; mkdir -p ~/.config/systemd/user; i=1; for port in $(HOST_PORTS); do name=$(APP_BASENAME)_$$i; $(REMOTE_ENGINE) generate systemd --name "$$name" --files --new; mv -f container-"$$name".service ~/.config/systemd/user/; i=$$((i+1)); done; systemctl --user daemon-reload; i=1; for port in $(HOST_PORTS); do name=$(APP_BASENAME)_$$i; systemctl --user enable --now container-"$$name".service; i=$$((i+1)); done'
+	uid=$$(id -u); \
+	export XDG_RUNTIME_DIR="/run/user/$$uid"; \
+	export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$$uid/bus"; \
+	mkdir -p ~/.config/systemd/user; \
+	systemctl --user stop container-$(APP_BASENAME).service || true; \
+	$(REMOTE_ENGINE) rm -f $(APP_BASENAME) >/dev/null 2>&1 || true; \
+	$(REMOTE_ENGINE) run -d --restart unless-stopped --read-only --tmpfs $(REMOTE_TMPFS) --platform $(REMOTE_PLATFORM) -p $(HOST_PORT):$(CONTAINER_PORT) $(REMOTE_EXTRA_RUN_ARGS) -e PORT=$(CONTAINER_PORT) --name $(APP_BASENAME) $(RUNTIME_IMAGE_NAME); \
+	$(REMOTE_ENGINE) generate systemd --name $(APP_BASENAME) --files --new; \
+	mv -f container-$(APP_BASENAME).service ~/.config/systemd/user/; \
+	systemctl --user daemon-reload; \
+	systemctl --user enable --now container-$(APP_BASENAME).service'
 	ssh $(REMOTE_CONN) "rm -f $(REMOTE_BASE_DIR)/$(RUNTIME_IMAGE_TAR)"
 
 run-remote-static:
@@ -221,7 +223,7 @@ run-remote-images: run-remote-static
 deploy-to-production: headers test save-runtime-image send-image run-remote delete-local-tars
 
 remote-logs:
-	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(APP_BASENAME)_1"
+	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(APP_BASENAME)"
 
 remote-logs-static:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(IMAGES_CONTAINER_NAME)"
