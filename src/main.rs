@@ -12,8 +12,6 @@ use axum::{
     routing::get,
 };
 use rand::RngExt;
-#[cfg(test)]
-use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use serde::Serialize;
@@ -62,11 +60,19 @@ struct AppState {
     urls: Vec<String>,
     breeds_lookup: FastMap<String, Vec<String>>,
     main_breeds: Vec<String>,
-    breed_images: FastMap<String, Vec<UrlId>>,
+    breed_images: FastMap<String, usize>,
     main_breed_images: Vec<Vec<UrlId>>,
     sub_breed_images: FastMap<String, FastMap<String, Vec<UrlId>>>,
     list_all_breeds_json: Bytes,
     list_main_breeds_json: Bytes,
+}
+
+fn get_breed_images<'a>(state: &'a AppState, breed: &str) -> Option<&'a [UrlId]> {
+    state
+        .breed_images
+        .get(breed)
+        .and_then(|&index| state.main_breed_images.get(index))
+        .map(Vec::as_slice)
 }
 
 #[derive(Serialize)]
@@ -121,8 +127,7 @@ struct NotFoundWithCodeResponse {
 async fn random_image(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, Json<RandomImageResponse>)> {
-    let selected = pick_random_ref(&state.main_breeds)
-        .and_then(|breed| state.breed_images.get(breed))
+    let selected = pick_random_ref(&state.main_breed_images)
         .and_then(|images| pick_random_ref(images))
         .and_then(|&image_id| state.urls.get(image_id))
         .map(String::as_str);
@@ -167,11 +172,11 @@ fn sample_breed_images<'a>(
     }
 
     let mut selected = Vec::with_capacity(picked);
-    for (images, &count) in breeds.iter().zip(&take) {
-        if count > 0 {
+    for (images, &take_from_breed) in breeds.iter().zip(&take) {
+        if take_from_breed > 0 {
             selected.extend(
                 images
-                    .sample(rng, count)
+                    .sample(rng, take_from_breed)
                     .map(|&image_id| urls[image_id].as_str()),
             );
         }
@@ -335,7 +340,7 @@ async fn breed_images_endpoint(
         return Err(main_breed_not_found());
     };
 
-    match state.breed_images.get(breed.as_ref()) {
+    match get_breed_images(&state, breed.as_ref()) {
         Some(images) if !images.is_empty() => Ok(Json(RandomImageRefsResponse {
             message: images.iter().map(|&i| state.urls[i].as_str()).collect(),
             status: "success",
@@ -360,7 +365,7 @@ async fn random_breed_image_endpoint(
         return Err(main_breed_not_found());
     };
 
-    match state.breed_images.get(breed.as_ref()) {
+    match get_breed_images(&state, breed.as_ref()) {
         Some(images) if !images.is_empty() => {
             let selected = pick_random_ref(images).map(|&i| state.urls[i].as_str());
             let image = selected.unwrap_or_default();
@@ -391,7 +396,7 @@ async fn random_breed_images_endpoint(
     };
     let count = parse_count_or_default_one(&count);
 
-    match state.breed_images.get(breed.as_ref()) {
+    match get_breed_images(&state, breed.as_ref()) {
         Some(images) if !images.is_empty() => {
             let capped = count.min(1_000).min(images.len());
             let selected = if capped == 1 {
@@ -823,6 +828,7 @@ fn sub_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
 
     #[test]
     fn parse_count_or_default_one_behaves_as_expected() {
@@ -982,6 +988,26 @@ fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
     out
 }
 
+fn index_breed_images(
+    main_breeds: &[String],
+    mut breed_images: FastMap<String, Vec<UrlId>>,
+) -> (FastMap<String, usize>, Vec<Vec<UrlId>>) {
+    let mut breed_indices = FastMap::with_capacity(main_breeds.len());
+    let mut images_by_breed = Vec::with_capacity(main_breeds.len());
+
+    for breed in main_breeds {
+        if let Some(images) = breed_images
+            .remove(breed)
+            .filter(|images| !images.is_empty())
+        {
+            breed_indices.insert(breed.clone(), images_by_breed.len());
+            images_by_breed.push(images);
+        }
+    }
+
+    (breed_indices, images_by_breed)
+}
+
 fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<String, Vec<UrlId>>> {
     let mut out: FastMap<String, FastMap<String, Vec<UrlId>>> = FastMap::new();
 
@@ -1041,12 +1067,8 @@ async fn run_server() {
         })
         .expect("serialize cached /breeds/list response"),
     );
-    let breed_images = build_breed_image_map(&manifest_paths);
-    let main_breed_images: Vec<Vec<UrlId>> = main_breeds
-        .iter()
-        .filter_map(|breed| breed_images.get(breed).filter(|images| !images.is_empty()))
-        .cloned()
-        .collect();
+    let (breed_images, main_breed_images) =
+        index_breed_images(&main_breeds, build_breed_image_map(&manifest_paths));
     let sub_breed_images = build_sub_breed_image_map(&manifest_paths);
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {} breeds", breeds.len());
@@ -1121,9 +1143,9 @@ async fn run_server() {
 }
 
 fn main() {
-    println!("Starting runtime in current-thread mode");
+    println!("Starting runtime in multi-thread mode");
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
