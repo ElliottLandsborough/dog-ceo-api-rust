@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch or PR cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast checks that need nothing but the code.
+  rust:
+    name: Check and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: make check
+        run: make check
+
+      - name: make test
+        run: make test
+
+  # Runs the server and compares it with production. Only starts if check/test passed.
+  parity:
+    name: Headers, parity and edge cases vs prod
+    needs: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # run-prod.sh may compile before it starts listening, so allow more than
+      # the script's 60 s default when the cache is cold.
+      STARTUP_TIMEOUT: "600"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Builds ahead of time so the servers started below come up quickly.
+      - name: make build-release
+        run: make build-release
+
+      - name: make headers
+        run: make headers
+
+      - name: make parity-start
+        run: make parity-start
+
+      # On pull requests a difference from prod is often the point of the change,
+      # so it is shown in the log but does not fail the run. On main it does.
+      - name: make compare-subbreed-outputs
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: make compare-subbreed-outputs
+
+      - name: Upload local server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-server-log
+          path: /tmp/dog-ceo-rust-parity-server.log
+          if-no-files-found: ignore
