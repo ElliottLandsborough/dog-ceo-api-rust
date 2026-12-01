@@ -867,6 +867,18 @@ fn sub_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     )
 }
 
+/// Returns the generic JSON 404 response for requests that match no registered route.
+async fn not_found_fallback() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(NotFoundWithCodeResponse {
+            status: "error",
+            message: "Not found",
+            code: 404,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,9 +983,9 @@ mod tests {
         assert_eq!(normalize_breed_segment(&too_long), None);
     }
 
-    /// Checks the status and response body shared by the not-found helpers.
-    #[test]
-    fn not_found_helpers_return_expected_payloads() {
+    /// Checks the status and response bodies returned by the not-found handlers.
+    #[tokio::test]
+    async fn not_found_helpers_return_expected_payloads() {
         let (main_status, Json(main_body)) = main_breed_not_found();
         assert_eq!(main_status, StatusCode::NOT_FOUND);
         assert_eq!(main_body.status, "error");
@@ -991,6 +1003,12 @@ mod tests {
             "Breed not found (sub breed does not exist)"
         );
         assert_eq!(sub_body.code, 404);
+
+        let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
+        assert_eq!(fallback_status, StatusCode::NOT_FOUND);
+        assert_eq!(fallback_body.status, "error");
+        assert_eq!(fallback_body.message, "Not found");
+        assert_eq!(fallback_body.code, 404);
     }
 }
 
@@ -1204,6 +1222,7 @@ async fn run_server() {
         )
         .route("/breed/{breed}/{sub_breed}", get(sub_breed_info_endpoint))
         .route("/breed/{breed}", get(breed_info_endpoint))
+        .fallback(not_found_fallback)
         .layer(middleware::from_fn(cache_control_middleware))
         .with_state(Arc::new(state));
 
