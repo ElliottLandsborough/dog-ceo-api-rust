@@ -23,6 +23,9 @@ The JSON response maps each breed name to its sub-breed array. Breeds without
 sub-breeds have an empty array. Missing or empty breed values return `400`;
 invalid or unknown breed names return `404`. Requests are limited to 256 breed
 values and a 32 KiB query string.
+Invalid or unknown breed errors use a fixed message and include an
+`invalid_breed` field containing up to 50 lowercase ASCII letters from the
+rejected value; other errors omit this field.
 
 Example response:
 
@@ -50,6 +53,9 @@ The public API and image headers can be checked independently with:
 ```bash
 make headers
 ```
+
+The API and image server send `X-Content-Type-Options: nosniff` on their
+responses, including errors.
 
 This check runs automatically as the first step of `make deploy-to-production`
 and stops the deployment if the live endpoints do not return the required

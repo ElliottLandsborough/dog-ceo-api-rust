@@ -6,8 +6,8 @@ use axum::{
     body::Bytes,
     extract::{Path, Request, State},
     http::{
-        StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -29,6 +29,9 @@ const DEFAULT_PORT: u16 = 3000;
 const MAX_RANDOM_IMAGES_PER_REQUEST: usize = 1_000;
 const MAX_MULTI_BREED_QUERY_BYTES: usize = 32 * 1024;
 const MAX_MULTI_BREED_VALUES: usize = 256;
+const MAX_INVALID_BREED_DISPLAY_LEN: usize = 50;
+const INVALID_MULTI_BREED_MESSAGE: &str =
+    "Breed not found (main breed does not exist or is invalid)";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestImage {
@@ -171,6 +174,8 @@ struct MultiBreedErrorResponse {
     status: &'static str,
     message: String,
     code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalid_breed: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -298,13 +303,15 @@ async fn list_multiple_sub_breeds(
     let breeds = match parse_multiple_breeds_query(request.uri().query()) {
         Ok(breeds) => breeds,
         Err(message) => {
-            return multi_breed_error(StatusCode::BAD_REQUEST, message.to_string()).into_response();
+            return multi_breed_error(StatusCode::BAD_REQUEST, message.to_string(), None)
+                .into_response();
         }
     };
     if breeds.is_empty() || breeds.iter().any(String::is_empty) {
         return multi_breed_error(
             StatusCode::BAD_REQUEST,
             "Query parameter 'breeds' is required and each value must be nonempty".to_string(),
+            None,
         )
         .into_response();
     }
@@ -353,13 +360,15 @@ fn collect_sub_breeds<'a>(
         let Some(normalized) = normalize_breed_segment(breed) else {
             return Err(multi_breed_error(
                 StatusCode::NOT_FOUND,
-                format!("Breed '{breed}' not found (main breed does not exist or is invalid)"),
+                INVALID_MULTI_BREED_MESSAGE.to_string(),
+                Some(sanitize_invalid_breed(breed)),
             ));
         };
         let Some(sub_breeds) = breeds_lookup.get(normalized.as_ref()) else {
             return Err(multi_breed_error(
                 StatusCode::NOT_FOUND,
-                format!("Breed '{breed}' not found (main breed does not exist or is invalid)"),
+                INVALID_MULTI_BREED_MESSAGE.to_string(),
+                Some(sanitize_invalid_breed(breed)),
             ));
         };
 
@@ -373,6 +382,7 @@ fn collect_sub_breeds<'a>(
 fn multi_breed_error(
     status: StatusCode,
     message: String,
+    invalid_breed: Option<String>,
 ) -> (StatusCode, Json<MultiBreedErrorResponse>) {
     (
         status,
@@ -380,8 +390,18 @@ fn multi_breed_error(
             status: "error",
             message,
             code: status.as_u16(),
+            invalid_breed,
         }),
     )
+}
+
+fn sanitize_invalid_breed(breed: &str) -> String {
+    breed
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .take(MAX_INVALID_BREED_DISPLAY_LEN)
+        .collect()
 }
 
 /// Returns one uniformly selected main breed, or an error if none are loaded.
@@ -505,6 +525,9 @@ async fn cache_control_middleware(req: Request, next: Next) -> Response {
         CACHE_CONTROL,
         cache_value.parse().expect("valid cache-control header"),
     );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 
     response
 }
@@ -1137,6 +1160,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     fn multi_breed_test_state() -> Arc<AppState> {
         let mut breeds_lookup = FastMap::default();
@@ -1167,6 +1191,35 @@ mod tests {
             .uri(uri)
             .body(axum::body::Body::empty())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn all_router_responses_include_nosniff_header() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/bad-request", get(|| async { StatusCode::BAD_REQUEST }))
+            .route(
+                "/server-error",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .fallback(not_found_fallback)
+            .layer(middleware::from_fn(cache_control_middleware));
+
+        for (uri, expected_status) in [
+            ("/", StatusCode::OK),
+            ("/bad-request", StatusCode::BAD_REQUEST),
+            ("/server-error", StatusCode::INTERNAL_SERVER_ERROR),
+            ("/missing", StatusCode::NOT_FOUND),
+        ] {
+            let response = app.clone().oneshot(multi_breed_request(uri)).await.unwrap();
+
+            assert_eq!(response.status(), expected_status, "{uri}");
+            assert_eq!(
+                response.headers().get(X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "{uri}"
+            );
+        }
     }
 
     async fn response_json(response: Response) -> serde_json::Value {
@@ -1248,7 +1301,7 @@ mod tests {
     async fn list_multiple_sub_breeds_rejects_an_invalid_breed() {
         let response = list_multiple_sub_breeds(
             State(multi_breed_test_state()),
-            multi_breed_request("/breeds/list/subbreeds?breeds=bulldog&breeds=notabreed"),
+            multi_breed_request("/breeds/list/subbreeds?breeds=bulldog&breeds=NOTABREED"),
         )
         .await;
 
@@ -1256,20 +1309,24 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["status"], "error");
         assert_eq!(body["code"], 404);
-        assert!(body["message"].as_str().unwrap().contains("notabreed"));
+        assert_eq!(body["message"], INVALID_MULTI_BREED_MESSAGE);
+        assert_eq!(body["invalid_breed"], "notabreed");
     }
 
     #[tokio::test]
     async fn list_multiple_sub_breeds_rejects_malformed_breed_names() {
         let invalid_values = [
-            "bad-name".to_string(),
-            "hound123".to_string(),
-            "%00".to_string(),
-            "%F0%9F%92%A5".to_string(),
-            "a".repeat(MAX_BREED_SEGMENT_LEN + 1),
+            ("bad-name".to_string(), "badname".to_string()),
+            ("hound123".to_string(), "hound".to_string()),
+            ("%00".to_string(), String::new()),
+            ("%F0%9F%92%A5".to_string(), String::new()),
+            (
+                "a".repeat(MAX_BREED_SEGMENT_LEN + 1),
+                "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN),
+            ),
         ];
 
-        for value in invalid_values {
+        for (value, expected_invalid_breed) in invalid_values {
             let uri = format!("/breeds/list/subbreeds?breeds={value}");
             let response = list_multiple_sub_breeds(
                 State(multi_breed_test_state()),
@@ -1280,7 +1337,11 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{value}");
             let body = response_json(response).await;
             assert_eq!(body["status"], "error");
-            assert!(body["message"].as_str().unwrap().contains("does not exist"));
+            assert_eq!(body["message"], INVALID_MULTI_BREED_MESSAGE);
+            assert_eq!(body["invalid_breed"], expected_invalid_breed);
+            let invalid_breed = body["invalid_breed"].as_str().unwrap();
+            assert!(invalid_breed.len() <= MAX_INVALID_BREED_DISPLAY_LEN);
+            assert!(invalid_breed.bytes().all(|byte| byte.is_ascii_lowercase()));
         }
     }
 
@@ -1314,6 +1375,7 @@ mod tests {
             let body = response_json(response).await;
             assert_eq!(body["status"], "error");
             assert_eq!(body["code"], 400);
+            assert!(body.get("invalid_breed").is_none());
         }
     }
 
