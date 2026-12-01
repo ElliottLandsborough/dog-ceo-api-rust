@@ -96,7 +96,7 @@ struct AppState {
     urls: Vec<String>,
     breeds_lookup: FastMap<String, Vec<String>>,
     main_breeds: Vec<String>,
-    breed_images: FastMap<String, usize>,
+    breed_index: FastMap<String, usize>,
     main_breed_images: Vec<Vec<UrlId>>,
     sub_breed_images: FastMap<String, FastMap<String, Vec<UrlId>>>,
     list_all_breeds_json: Bytes,
@@ -106,7 +106,7 @@ struct AppState {
 /// Resolves a breed name to its image IDs in the shared breed-image storage.
 fn get_breed_images<'a>(state: &'a AppState, breed: &str) -> Option<&'a [UrlId]> {
     state
-        .breed_images
+        .breed_index
         .get(breed)
         .and_then(|&index| state.main_breed_images.get(index))
         .map(Vec::as_slice)
@@ -899,7 +899,7 @@ async fn run_server() {
         .expect("serialize cached /breeds/list response"),
     );
     let breeds_lookup: FastMap<String, Vec<String>> = breeds.into_iter().collect();
-    let (breed_images, main_breed_images) =
+    let (breed_index, main_breed_images) =
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
     let sub_breed_images = build_sub_breed_image_map(&manifest_images);
     let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
@@ -911,7 +911,7 @@ async fn run_server() {
         urls,
         breeds_lookup,
         main_breeds,
-        breed_images,
+        breed_index,
         main_breed_images,
         sub_breed_images,
         list_all_breeds_json,
