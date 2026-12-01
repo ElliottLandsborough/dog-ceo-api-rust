@@ -33,6 +33,9 @@ thread_local! {
     static FAST_RNG: RefCell<SmallRng> = RefCell::new(rand::make_rng());
 }
 
+/// Runs a random operation with this thread's reusable RNG.
+///
+/// Keeping the generator thread-local avoids sharing it across request workers.
 fn with_fast_rng<T>(f: impl FnOnce(&mut SmallRng) -> T) -> T {
     FAST_RNG.with(|rng| {
         let mut rng = rng.borrow_mut();
@@ -40,6 +43,7 @@ fn with_fast_rng<T>(f: impl FnOnce(&mut SmallRng) -> T) -> T {
     })
 }
 
+/// Returns a reference to a uniformly selected item, or `None` for an empty slice.
 fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     if items.is_empty() {
         None
@@ -48,6 +52,7 @@ fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     }
 }
 
+/// Parses the embedded NUL-delimited image manifest into paths, ignoring empty entries.
 fn parse_manifest(bytes: &[u8]) -> Vec<PathBuf> {
     bytes
         .split(|b| *b == 0)
@@ -67,6 +72,7 @@ struct AppState {
     list_main_breeds_json: Bytes,
 }
 
+/// Resolves a breed name to its image IDs in the shared breed-image storage.
 fn get_breed_images<'a>(state: &'a AppState, breed: &str) -> Option<&'a [UrlId]> {
     state
         .breed_images
@@ -124,6 +130,9 @@ struct NotFoundWithCodeResponse {
     code: u16,
 }
 
+/// Returns one random image, choosing a breed uniformly before choosing its image.
+///
+/// Returns an internal-server-error response if the application has no breed images.
 async fn random_image(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, Json<RandomImageResponse>)> {
@@ -149,6 +158,8 @@ async fn random_image(
     .into_response())
 }
 
+/// Samples up to `count` unique image URLs with uniform choices among breeds that
+/// still have unselected images, then shuffles the results to avoid breed grouping.
 fn sample_breed_images<'a>(
     rng: &mut SmallRng,
     breeds: &[Vec<UrlId>],
@@ -185,6 +196,7 @@ fn sample_breed_images<'a>(
     selected
 }
 
+/// Returns a capped number of distinct random image URLs across breeds.
 async fn random_images(Path(count): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let count = parse_count_or_default_one(&count);
     let capped = count.min(1_000).min(state.urls.len());
@@ -199,14 +211,17 @@ async fn random_images(Path(count): Path<String>, State(state): State<Arc<AppSta
     .into_response()
 }
 
+/// Returns the cached JSON list of every main breed and its sub-breeds.
 async fn list_all_breeds(State(state): State<Arc<AppState>>) -> Response {
     cached_json_response(&state.list_all_breeds_json)
 }
 
+/// Returns the cached JSON list of main breeds.
 async fn list_main_breeds(State(state): State<Arc<AppState>>) -> Response {
     cached_json_response(&state.list_main_breeds_json)
 }
 
+/// Returns one uniformly selected main breed, or an error if none are loaded.
 async fn random_main_breed(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, Json<RandomImageResponse>)> {
@@ -229,6 +244,7 @@ async fn random_main_breed(
     .into_response())
 }
 
+/// Returns up to the requested number of distinct randomly selected main breeds.
 async fn random_main_breeds(
     Path(count): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -256,6 +272,7 @@ async fn random_main_breeds(
     .into_response()
 }
 
+/// Returns one random main breed together with its sub-breed list.
 async fn random_all_breeds(State(state): State<Arc<AppState>>) -> Response {
     let selected = pick_random_ref(&state.main_breeds).map(String::as_str);
 
@@ -274,6 +291,7 @@ async fn random_all_breeds(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
+/// Returns up to the requested number of distinct main breeds and their sub-breeds.
 async fn random_all_breeds_count(
     Path(count): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -304,10 +322,12 @@ async fn random_all_breeds_count(
     .into_response()
 }
 
+/// Builds a JSON response around an already-serialized payload.
 fn cached_json_response(payload: &Bytes) -> Response {
     ([(CONTENT_TYPE, "application/json")], payload.clone()).into_response()
 }
 
+/// Applies no-store caching to random routes and short public caching to breed data.
 async fn cache_control_middleware(req: Request, next: Next) -> Response {
     let is_random = req.uri().path().contains("/random");
     let is_breed_or_breeds = {
@@ -332,6 +352,7 @@ async fn cache_control_middleware(req: Request, next: Next) -> Response {
     response
 }
 
+/// Lists image URLs for a validated main breed, returning 404 when it is unknown.
 async fn breed_images_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -357,6 +378,7 @@ async fn breed_images_endpoint(
     }
 }
 
+/// Returns one random image URL for a validated main breed.
 async fn random_breed_image_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -387,6 +409,7 @@ async fn random_breed_image_endpoint(
     }
 }
 
+/// Returns up to the requested number of distinct image URLs for one main breed.
 async fn random_breed_images_endpoint(
     Path((breed, count)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -429,6 +452,7 @@ async fn random_breed_images_endpoint(
     }
 }
 
+/// Lists the sub-breeds for a validated main breed.
 async fn list_sub_breeds_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -454,6 +478,7 @@ async fn list_sub_breeds_endpoint(
     }
 }
 
+/// Returns one random sub-breed, distinguishing unknown breeds from breeds without sub-breeds.
 async fn random_sub_breed_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -492,6 +517,7 @@ async fn random_sub_breed_endpoint(
     }
 }
 
+/// Returns up to the requested number of distinct sub-breeds for one main breed.
 async fn random_sub_breeds_endpoint(
     Path((breed, count)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -542,6 +568,7 @@ async fn random_sub_breeds_endpoint(
     }
 }
 
+/// Lists image URLs for a validated main-breed and sub-breed pair.
 async fn sub_breed_images_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -567,6 +594,7 @@ async fn sub_breed_images_endpoint(
     }
 }
 
+/// Returns one random image URL for a validated main-breed and sub-breed pair.
 async fn random_sub_breed_image_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -604,12 +632,14 @@ async fn random_sub_breed_image_endpoint(
     }
 }
 
+/// Handles the Corgi/Pembroke random-image route using the existing breed handler.
 async fn random_corgi_pembroke_image_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
     random_breed_image_endpoint(Path(String::from("pembroke")), State(state)).await
 }
 
+/// Returns up to the requested number of distinct image URLs for a sub-breed.
 async fn random_sub_breed_images_endpoint(
     Path((breed, sub_breed, count)): Path<(String, String, String)>,
     State(state): State<Arc<AppState>>,
@@ -659,6 +689,7 @@ async fn random_sub_breed_images_endpoint(
     }
 }
 
+/// Reports that breed metadata is unavailable after validating the requested breed.
 async fn breed_info_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -681,6 +712,7 @@ async fn breed_info_endpoint(
     Err(main_breed_not_found())
 }
 
+/// Validates a main-breed/sub-breed pair and reports that metadata is unavailable.
 async fn sub_breed_info_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -710,6 +742,7 @@ async fn sub_breed_info_endpoint(
     ))
 }
 
+/// Converts a manifest path into its public Dog CEO image URL.
 fn to_public_url(path: &PathBuf) -> String {
     let path_str = path.to_string_lossy();
     let trimmed = path_str
@@ -718,6 +751,7 @@ fn to_public_url(path: &PathBuf) -> String {
     format!("https://images.dog.ceo/breeds/{trimmed}")
 }
 
+/// Parses a positive decimal count; malformed, zero, negative, or oversized input becomes one.
 fn parse_count_or_default_one(value: &str) -> usize {
     if value.len() > MAX_COUNT_INPUT_LEN {
         return 1;
@@ -748,6 +782,7 @@ fn parse_count_or_default_one(value: &str) -> usize {
     if neg || n == 0 { 1 } else { n }
 }
 
+/// Parses a sub-breed count, treating negative values as the API's default of ten.
 fn parse_sub_breed_random_count(value: &str) -> usize {
     if value.len() > MAX_COUNT_INPUT_LEN {
         return 1;
@@ -784,6 +819,7 @@ fn parse_sub_breed_random_count(value: &str) -> usize {
     }
 }
 
+/// Accepts ASCII letters only and returns a lowercase value, borrowing when already lowercase.
 fn normalize_breed_segment(input: &str) -> Option<Cow<'_, str>> {
     if input.is_empty() || input.len() > MAX_BREED_SEGMENT_LEN {
         return None;
@@ -803,6 +839,7 @@ fn normalize_breed_segment(input: &str) -> Option<Cow<'_, str>> {
     })
 }
 
+/// Creates the standard 404 response for a missing or invalid main breed.
 fn main_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     (
         StatusCode::NOT_FOUND,
@@ -814,6 +851,7 @@ fn main_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     )
 }
 
+/// Creates the standard 404 response for a missing or invalid sub-breed.
 fn sub_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     (
         StatusCode::NOT_FOUND,
@@ -830,6 +868,7 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
 
+    /// Covers valid counts and inputs that must fall back to one.
     #[test]
     fn parse_count_or_default_one_behaves_as_expected() {
         assert_eq!(parse_count_or_default_one("1"), 1);
@@ -843,6 +882,7 @@ mod tests {
         assert_eq!(parse_count_or_default_one(&huge), 1);
     }
 
+    /// Ensures sampling returns no duplicate URLs and never exceeds available images.
     #[test]
     fn sample_breed_images_returns_unique_urls_up_to_available_count() {
         let breeds = vec![vec![0, 1, 2], vec![3]];
@@ -863,6 +903,7 @@ mod tests {
         );
     }
 
+    /// Checks that a breed with one image is as likely as a breed with many images.
     #[test]
     fn single_pick_is_uniform_over_breeds_not_images() {
         let urls: Vec<String> = (0..101).map(|i| i.to_string()).collect();
@@ -876,6 +917,7 @@ mod tests {
         assert!((4_500..5_500).contains(&hits));
     }
 
+    /// Covers the special negative-count behavior used for random sub-breeds.
     #[test]
     fn parse_sub_breed_random_count_behaves_as_expected() {
         assert_eq!(parse_sub_breed_random_count("1"), 1);
@@ -889,6 +931,7 @@ mod tests {
         assert_eq!(parse_sub_breed_random_count(&huge), 1);
     }
 
+    /// Verifies that alphabetic breed segments are accepted and lowercased.
     #[test]
     fn normalize_breed_segment_accepts_and_normalizes_ascii_letters() {
         assert_eq!(normalize_breed_segment("hound").as_deref(), Some("hound"));
@@ -896,6 +939,7 @@ mod tests {
         assert_eq!(normalize_breed_segment("German").as_deref(), Some("german"));
     }
 
+    /// Rejects empty, nonalphabetic, non-ASCII, and overlong breed segments.
     #[test]
     fn normalize_breed_segment_rejects_invalid_inputs() {
         assert_eq!(normalize_breed_segment(""), None);
@@ -908,6 +952,7 @@ mod tests {
         assert_eq!(normalize_breed_segment(&too_long), None);
     }
 
+    /// Checks the status and response body shared by the not-found helpers.
     #[test]
     fn not_found_helpers_return_expected_payloads() {
         let (main_status, Json(main_body)) = main_breed_not_found();
@@ -930,6 +975,7 @@ mod tests {
     }
 }
 
+/// Builds an ordered mapping from each main breed to its distinct sorted sub-breeds.
 fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
     let mut temp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -960,6 +1006,7 @@ fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
+/// Groups manifest image indexes by their main breed, derived from each folder name.
 fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
     let mut out: FastMap<String, Vec<UrlId>> = FastMap::new();
 
@@ -988,6 +1035,7 @@ fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
     out
 }
 
+/// Moves nonempty image lists into indexed storage and maps breed names to those indexes.
 fn index_breed_images(
     main_breeds: &[String],
     mut breed_images: FastMap<String, Vec<UrlId>>,
@@ -1008,6 +1056,7 @@ fn index_breed_images(
     (breed_indices, images_by_breed)
 }
 
+/// Groups manifest image indexes by lowercase main-breed and sub-breed names.
 fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<String, Vec<UrlId>>> {
     let mut out: FastMap<String, FastMap<String, Vec<UrlId>>> = FastMap::new();
 
@@ -1034,6 +1083,7 @@ fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<Strin
     out
 }
 
+/// Preserves the original Unix path bytes when constructing a path from the manifest.
 #[cfg(unix)]
 fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     use std::ffi::OsStr;
@@ -1041,11 +1091,13 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(bytes))
 }
 
+/// Converts a manifest path to a platform path, replacing invalid UTF-8 lossily.
 #[cfg(not(unix))]
 fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Loads image and breed data, builds the router, and serves requests on port 3000.
 async fn run_server() {
     let manifest_paths = parse_manifest(MANIFEST_BYTES);
     let urls: Vec<String> = manifest_paths.iter().map(to_public_url).collect();
@@ -1143,6 +1195,7 @@ async fn run_server() {
         .expect("server encountered an error");
 }
 
+/// Waits for Ctrl+C or SIGTERM so the HTTP server can drain active connections.
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -1171,6 +1224,7 @@ async fn shutdown_signal() {
     println!("Shutdown signal received; draining connections");
 }
 
+/// Starts the multi-thread Tokio runtime and runs the HTTP server until shutdown.
 fn main() {
     println!("Starting runtime in multi-thread mode");
 
