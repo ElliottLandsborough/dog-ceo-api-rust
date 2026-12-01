@@ -37,6 +37,13 @@ thread_local! {
     static FAST_RNG: RefCell<SmallRng> = RefCell::new(rand::make_rng());
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ManifestImage {
+    url: String,
+    breed: String,
+    sub_breed: Option<String>,
+}
+
 /// Runs a random operation with this thread's reusable RNG.
 ///
 /// Keeping the generator thread-local avoids sharing it across request workers.
@@ -57,29 +64,36 @@ fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
 }
 
 /// Parses the NUL-delimited manifest, keeping only JPG files inside nonempty breed folders.
-fn parse_manifest(bytes: &[u8]) -> Vec<PathBuf> {
+fn parse_manifest(bytes: &[u8]) -> Vec<ManifestImage> {
     bytes
         .split(|b| *b == 0)
-        .filter(|entry| is_breed_image_path(entry))
-        .map(bytes_to_path)
+        .filter_map(parse_manifest_entry)
         .collect()
 }
 
-/// Checks that a manifest entry has a nonempty first folder and a JPG filename.
-fn is_breed_image_path(entry: &[u8]) -> bool {
-    let relative_path = entry.strip_prefix(b"dog-api-images/").unwrap_or(entry);
-    let Some(folder_end) = relative_path.iter().position(|byte| *byte == b'/') else {
-        return false;
-    };
+/// Parses an image entry's URL and breed names, filtering directory and non-JPG entries.
+fn parse_manifest_entry(entry: &[u8]) -> Option<ManifestImage> {
+    let path = bytes_to_path(entry);
+    let path_str = path.to_string_lossy();
+    let trimmed = path_str
+        .strip_prefix("dog-api-images/")
+        .unwrap_or(&path_str);
+    let (folder, image_path) = trimmed.split_once('/')?;
+    let file_name = image_path.rsplit('/').next().unwrap_or_default();
 
-    let folder = &relative_path[..folder_end];
-    let image_path = &relative_path[folder_end + 1..];
-    let file_name = image_path
-        .rsplit(|byte| *byte == b'/')
-        .next()
-        .unwrap_or_default();
+    if folder.is_empty() || file_name.len() <= ".jpg".len() || !file_name.ends_with(".jpg") {
+        return None;
+    }
 
-    !folder.is_empty() && file_name.len() > b".jpg".len() && file_name.ends_with(b".jpg")
+    let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
+        panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
+    });
+
+    Some(ManifestImage {
+        url: to_public_url(&path_str),
+        breed: breed.to_string(),
+        sub_breed: sub_breed.map(str::to_string),
+    })
 }
 
 struct AppState {
@@ -764,12 +778,9 @@ async fn sub_breed_info_endpoint(
     ))
 }
 
-/// Converts a manifest path into its public Dog CEO image URL.
-fn to_public_url(path: &PathBuf) -> String {
-    let path_str = path.to_string_lossy();
-    let trimmed = path_str
-        .strip_prefix("dog-api-images/")
-        .unwrap_or(&path_str);
+/// Converts a manifest path string into its public Dog CEO image URL.
+fn to_public_url(path: &str) -> String {
+    let trimmed = path.strip_prefix("dog-api-images/").unwrap_or(path);
     format!("https://images.dog.ceo/breeds/{trimmed}")
 }
 
@@ -1001,27 +1012,35 @@ mod tests {
             dog-api-images/beagle/solo.jpg\0\
             dog-api-images/beagle-english/sub.jpg\0";
 
-        let paths = parse_manifest(manifest);
+        let images = parse_manifest(manifest);
 
         assert_eq!(
-            paths,
+            images,
             vec![
-                PathBuf::from("dog-api-images/beagle/solo.jpg"),
-                PathBuf::from("dog-api-images/beagle-english/sub.jpg"),
+                ManifestImage {
+                    url: "https://images.dog.ceo/breeds/beagle/solo.jpg".to_string(),
+                    breed: "beagle".to_string(),
+                    sub_breed: None,
+                },
+                ManifestImage {
+                    url: "https://images.dog.ceo/breeds/beagle-english/sub.jpg".to_string(),
+                    breed: "beagle".to_string(),
+                    sub_breed: Some("english".to_string()),
+                },
             ]
         );
         assert_eq!(
-            build_breed_map(&paths),
+            build_breed_map(&images),
             BTreeMap::from([("beagle".to_string(), vec!["english".to_string()])])
         );
         assert_eq!(
-            build_breed_image_map(&paths)
+            build_breed_image_map(&images)
                 .get("beagle")
                 .map(Vec::as_slice),
             Some(&[0, 1][..])
         );
         assert_eq!(
-            build_sub_breed_image_map(&paths)
+            build_sub_breed_image_map(&images)
                 .get("beagle")
                 .and_then(|sub_breeds| sub_breeds.get("english"))
                 .map(Vec::as_slice),
@@ -1095,28 +1114,16 @@ mod tests {
 }
 
 /// Builds an ordered mapping from each main breed to its distinct sorted sub-breeds.
-fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
+fn build_breed_map(images: &[ManifestImage]) -> BTreeMap<String, Vec<String>> {
     let mut temp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for path in paths {
-        let path_str = path.to_string_lossy();
-        let trimmed = path_str
-            .strip_prefix("dog-api-images/")
-            .unwrap_or(&path_str);
-        let Some(folder) = trimmed.split('/').next() else {
-            continue;
-        };
-
-        let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
-            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
-        });
-
-        if let Some(sub_breed) = sub_breed {
-            temp.entry(breed.to_string())
+    for image in images {
+        if let Some(sub_breed) = &image.sub_breed {
+            temp.entry(image.breed.clone())
                 .or_default()
-                .insert(sub_breed.to_string());
+                .insert(sub_breed.clone());
         } else {
-            temp.entry(breed.to_string()).or_default();
+            temp.entry(image.breed.clone()).or_default();
         }
     }
 
@@ -1125,24 +1132,12 @@ fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Groups manifest image indexes by their main breed, derived from each folder name.
-fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
+/// Groups manifest image indexes by their already parsed main breed.
+fn build_breed_image_map(images: &[ManifestImage]) -> FastMap<String, Vec<UrlId>> {
     let mut out: FastMap<String, Vec<UrlId>> = FastMap::new();
 
-    for (i, path) in paths.iter().enumerate() {
-        let path_str = path.to_string_lossy();
-        let trimmed = path_str
-            .strip_prefix("dog-api-images/")
-            .unwrap_or(&path_str);
-        let Some(folder) = trimmed.split('/').next() else {
-            continue;
-        };
-
-        let (breed, _) = parse_breed_folder(folder).unwrap_or_else(|error| {
-            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
-        });
-
-        out.entry(breed.to_string()).or_default().push(i);
+    for (i, image) in images.iter().enumerate() {
+        out.entry(image.breed.clone()).or_default().push(i);
     }
 
     out
@@ -1169,27 +1164,17 @@ fn index_breed_images(
     (breed_indices, images_by_breed)
 }
 
-/// Groups manifest image indexes by the validated lowercase main-breed and sub-breed names.
-fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<String, Vec<UrlId>>> {
+/// Groups manifest image indexes by their already parsed breed and sub-breed names.
+fn build_sub_breed_image_map(
+    images: &[ManifestImage],
+) -> FastMap<String, FastMap<String, Vec<UrlId>>> {
     let mut out: FastMap<String, FastMap<String, Vec<UrlId>>> = FastMap::new();
 
-    for (i, path) in paths.iter().enumerate() {
-        let path_str = path.to_string_lossy();
-        let trimmed = path_str
-            .strip_prefix("dog-api-images/")
-            .unwrap_or(&path_str);
-        let Some(folder) = trimmed.split('/').next() else {
-            continue;
-        };
-
-        let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
-            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
-        });
-
-        if let Some(sub_breed) = sub_breed {
-            out.entry(breed.to_string())
+    for (i, image) in images.iter().enumerate() {
+        if let Some(sub_breed) = &image.sub_breed {
+            out.entry(image.breed.clone())
                 .or_default()
-                .entry(sub_breed.to_string())
+                .entry(sub_breed.clone())
                 .or_default()
                 .push(i);
         }
@@ -1214,9 +1199,8 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
-    let manifest_paths = parse_manifest(MANIFEST_BYTES);
-    let urls: Vec<String> = manifest_paths.iter().map(to_public_url).collect();
-    let breeds = build_breed_map(&manifest_paths);
+    let manifest_images = parse_manifest(MANIFEST_BYTES);
+    let breeds = build_breed_map(&manifest_images);
     let breeds_lookup: FastMap<String, Vec<String>> =
         breeds.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let main_breeds: Vec<String> = breeds.keys().cloned().collect();
@@ -1235,8 +1219,9 @@ async fn run_server() {
         .expect("serialize cached /breeds/list response"),
     );
     let (breed_images, main_breed_images) =
-        index_breed_images(&main_breeds, build_breed_image_map(&manifest_paths));
-    let sub_breed_images = build_sub_breed_image_map(&manifest_paths);
+        index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
+    let sub_breed_images = build_sub_breed_image_map(&manifest_images);
+    let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {} breeds", breeds.len());
 
