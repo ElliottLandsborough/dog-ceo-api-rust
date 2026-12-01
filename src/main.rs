@@ -35,6 +35,12 @@ struct ManifestImage {
     sub_breed: Option<&'static str>,
 }
 
+enum ManifestEntryResult {
+    Image(ManifestImage),
+    Directory,
+    Skipped,
+}
+
 /// Returns a reference to a uniformly selected item, or `None` for an empty slice.
 fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     if items.is_empty() {
@@ -51,38 +57,45 @@ fn choose_multiple_shuffled<I: IntoIterator>(source: I, amount: usize) -> Vec<I:
     selected
 }
 
-/// Parses the NUL-delimited manifest and counts files that are not JPGs.
+/// Parses the NUL-delimited manifest and counts skipped files, excluding directories.
 fn parse_manifest(bytes: &'static [u8]) -> (Vec<ManifestImage>, usize) {
-    let mut non_jpg_files = 0;
-    let images = bytes
-        .split(|b| *b == 0)
-        .filter_map(|entry| {
-            if !entry.is_empty() && !entry.ends_with(b"/") && !entry.ends_with(b".jpg") {
-                non_jpg_files += 1;
-            }
-            parse_manifest_entry(entry)
-        })
-        .collect();
-    (images, non_jpg_files)
+    let mut images = Vec::new();
+    let mut skipped_files = 0;
+
+    for entry in bytes.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        match parse_manifest_entry(entry) {
+            ManifestEntryResult::Image(image) => images.push(image),
+            ManifestEntryResult::Directory => {}
+            ManifestEntryResult::Skipped => skipped_files += 1,
+        }
+    }
+
+    (images, skipped_files)
 }
 
-/// Parses an image entry's URL and breed names, filtering directory and non-JPG entries.
-fn parse_manifest_entry(entry: &'static [u8]) -> Option<ManifestImage> {
+/// Classifies a manifest path as an image, a directory, or a skipped file.
+fn parse_manifest_entry(entry: &'static [u8]) -> ManifestEntryResult {
+    if entry.ends_with(b"/") {
+        return ManifestEntryResult::Directory;
+    }
+
     let path_str = std::str::from_utf8(entry)
         .unwrap_or_else(|error| panic!("manifest path is not valid UTF-8: {error}"));
     let trimmed = path_str.strip_prefix("dog-api-images/").unwrap_or(path_str);
-    let (folder, image_path) = trimmed.split_once('/')?;
+    let Some((folder, image_path)) = trimmed.split_once('/') else {
+        return ManifestEntryResult::Skipped;
+    };
     let file_name = image_path.rsplit('/').next().unwrap_or_default();
 
     if folder.is_empty() || file_name.len() <= ".jpg".len() || !file_name.ends_with(".jpg") {
-        return None;
+        return ManifestEntryResult::Skipped;
     }
 
     let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
         panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
     });
 
-    Some(ManifestImage {
+    ManifestEntryResult::Image(ManifestImage {
         url: to_public_url(path_str),
         breed,
         sub_breed,
@@ -862,7 +875,7 @@ fn build_sub_breed_image_map(
 
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
-    let (manifest_images, non_jpg_files) = parse_manifest(MANIFEST_BYTES);
+    let (manifest_images, skipped_files) = parse_manifest(MANIFEST_BYTES);
     let breeds = build_breed_map(&manifest_images);
     let breed_count = breeds.len();
     let main_breeds: Vec<String> = breeds.keys().cloned().collect();
@@ -885,7 +898,7 @@ async fn run_server() {
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
     let sub_breed_images = build_sub_breed_image_map(&manifest_images);
     let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
-    println!("Skipped {non_jpg_files} manifest files that aren't .jpg");
+    println!("Skipped {skipped_files} manifest files");
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {breed_count} breeds");
 
@@ -1090,7 +1103,7 @@ mod tests {
         assert!(parse_port("abc").is_err());
     }
 
-    /// Filters directory entries and non-JPG files before building breed maps.
+    /// Filters files the parser cannot use and counts them without counting directories.
     #[test]
     fn parse_manifest_keeps_only_jpg_files_in_breed_folders() {
         let manifest = b"dog-api-images/\0\
@@ -1101,9 +1114,9 @@ mod tests {
             dog-api-images/beagle/solo.jpg\0\
             dog-api-images/beagle-english/sub.jpg\0";
 
-        let (images, non_jpg_files) = parse_manifest(manifest);
+        let (images, skipped_files) = parse_manifest(manifest);
 
-        assert_eq!(non_jpg_files, 1);
+        assert_eq!(skipped_files, 3);
         assert_eq!(
             images,
             vec![
