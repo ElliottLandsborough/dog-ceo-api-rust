@@ -70,9 +70,7 @@ fn parse_manifest(bytes: &'static [u8]) -> (Vec<ManifestImage>, usize) {
 fn parse_manifest_entry(entry: &'static [u8]) -> Option<ManifestImage> {
     let path_str = std::str::from_utf8(entry)
         .unwrap_or_else(|error| panic!("manifest path is not valid UTF-8: {error}"));
-    let trimmed = path_str
-        .strip_prefix("dog-api-images/")
-        .unwrap_or(&path_str);
+    let trimmed = path_str.strip_prefix("dog-api-images/").unwrap_or(path_str);
     let (folder, image_path) = trimmed.split_once('/')?;
     let file_name = image_path.rsplit('/').next().unwrap_or_default();
 
