@@ -343,7 +343,9 @@ fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<String>, &'sta
         if breeds.len() == MAX_MULTI_BREED_VALUES {
             return Err("A maximum of 256 breed values may be requested");
         }
-        breeds.push(value.into_owned());
+        // Surrounding whitespace is ignored, like letter case. A whitespace-only
+        // value becomes empty and is rejected as a 400 by the caller.
+        breeds.push(value.trim().to_owned());
     }
 
     Ok(breeds)
@@ -395,13 +397,31 @@ fn multi_breed_error(
     )
 }
 
+/// Percent-encodes a rejected breed value for display in an error response.
+///
+/// The output only contains `A-Z a-z 0-9 - . _ ~ %`, so it is safe to echo back,
+/// but unlike stripping characters it stays faithful to what the client sent.
+/// It is capped at `MAX_INVALID_BREED_DISPLAY_LEN` bytes without splitting an escape.
 fn sanitize_invalid_breed(breed: &str) -> String {
-    breed
-        .bytes()
-        .filter(u8::is_ascii_alphabetic)
-        .map(|byte| byte.to_ascii_lowercase() as char)
-        .take(MAX_INVALID_BREED_DISPLAY_LEN)
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(MAX_INVALID_BREED_DISPLAY_LEN);
+
+    for byte in breed.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        let needed = if unreserved { 1 } else { 3 };
+        if out.len() + needed > MAX_INVALID_BREED_DISPLAY_LEN {
+            break;
+        }
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0F)] as char);
+        }
+    }
+
+    out
 }
 
 /// Returns one uniformly selected main breed, or an error if none are loaded.
@@ -1310,16 +1330,84 @@ mod tests {
         assert_eq!(body["status"], "error");
         assert_eq!(body["code"], 404);
         assert_eq!(body["message"], INVALID_MULTI_BREED_MESSAGE);
-        assert_eq!(body["invalid_breed"], "notabreed");
+        assert_eq!(body["invalid_breed"], "NOTABREED");
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_trims_surrounding_whitespace() {
+        let response = list_multiple_sub_breeds(
+            State(multi_breed_test_state()),
+            multi_breed_request(
+                "/breeds/list/subbreeds?breeds=%20%20bulldog%20%20&breeds=%09beagle%0A&breeds=+retriever",
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["message"]["bulldog"],
+            serde_json::json!(["boston", "english"])
+        );
+        assert_eq!(body["message"]["beagle"], serde_json::json!([]));
+        assert!(body["message"]["retriever"].is_array());
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_rejects_whitespace_only_values_as_bad_request() {
+        for uri in [
+            "/breeds/list/subbreeds?breeds=%20",
+            "/breeds/list/subbreeds?breeds=+",
+            "/breeds/list/subbreeds?breeds=%09%0A&breeds=bulldog",
+        ] {
+            let response =
+                list_multiple_sub_breeds(State(multi_breed_test_state()), multi_breed_request(uri))
+                    .await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = response_json(response).await;
+            assert!(body.get("invalid_breed").is_none(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn sanitize_invalid_breed_percent_encodes_without_losing_information() {
+        assert_eq!(sanitize_invalid_breed("notadog"), "notadog");
+        assert_eq!(sanitize_invalid_breed("bull dog"), "bull%20dog");
+        assert_eq!(sanitize_invalid_breed("bull&dog"), "bull%26dog");
+        assert_eq!(
+            sanitize_invalid_breed("bulldog,retriever"),
+            "bulldog%2Cretriever"
+        );
+        assert_eq!(sanitize_invalid_breed("<script>"), "%3Cscript%3E");
+        assert_eq!(sanitize_invalid_breed("a\r\nb"), "a%0D%0Ab");
+        assert_eq!(sanitize_invalid_breed("\0"), "%00");
+        assert_eq!(sanitize_invalid_breed("🐶"), "%F0%9F%90%B6");
+        assert_eq!(sanitize_invalid_breed("bulld\u{43e}g"), "bulld%D0%BEg");
+    }
+
+    #[test]
+    fn sanitize_invalid_breed_truncates_without_splitting_an_escape() {
+        // 48 plain bytes leave room for 2 more, which is not enough for "%20".
+        let value = format!("{} x", "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN - 2));
+        let shown = sanitize_invalid_breed(&value);
+        assert_eq!(shown, "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN - 2));
+
+        let shown = sanitize_invalid_breed(&"💥".repeat(100));
+        assert!(shown.len() <= MAX_INVALID_BREED_DISPLAY_LEN);
+        assert_eq!(shown.len() % 3, 0);
+        assert!(shown.starts_with("%F0%9F%92%A5"));
     }
 
     #[tokio::test]
     async fn list_multiple_sub_breeds_rejects_malformed_breed_names() {
         let invalid_values = [
-            ("bad-name".to_string(), "badname".to_string()),
-            ("hound123".to_string(), "hound".to_string()),
-            ("%00".to_string(), String::new()),
-            ("%F0%9F%92%A5".to_string(), String::new()),
+            ("bad-name".to_string(), "bad-name".to_string()),
+            ("hound123".to_string(), "hound123".to_string()),
+            ("%00".to_string(), "%00".to_string()),
+            ("%F0%9F%92%A5".to_string(), "%F0%9F%92%A5".to_string()),
+            ("bull%26dog".to_string(), "bull%26dog".to_string()),
+            ("bull+dog".to_string(), "bull%20dog".to_string()),
             (
                 "a".repeat(MAX_BREED_SEGMENT_LEN + 1),
                 "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN),
@@ -1341,7 +1429,9 @@ mod tests {
             assert_eq!(body["invalid_breed"], expected_invalid_breed);
             let invalid_breed = body["invalid_breed"].as_str().unwrap();
             assert!(invalid_breed.len() <= MAX_INVALID_BREED_DISPLAY_LEN);
-            assert!(invalid_breed.bytes().all(|byte| byte.is_ascii_lowercase()));
+            assert!(invalid_breed.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'%')
+            }));
         }
     }
 
