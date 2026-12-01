@@ -56,13 +56,30 @@ fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     }
 }
 
-/// Parses the embedded NUL-delimited image manifest into paths, ignoring empty entries.
+/// Parses the NUL-delimited manifest, keeping only JPG files inside nonempty breed folders.
 fn parse_manifest(bytes: &[u8]) -> Vec<PathBuf> {
     bytes
         .split(|b| *b == 0)
-        .filter(|chunk| !chunk.is_empty())
+        .filter(|entry| is_breed_image_path(entry))
         .map(bytes_to_path)
         .collect()
+}
+
+/// Checks that a manifest entry has a nonempty first folder and a JPG filename.
+fn is_breed_image_path(entry: &[u8]) -> bool {
+    let relative_path = entry.strip_prefix(b"dog-api-images/").unwrap_or(entry);
+    let Some(folder_end) = relative_path.iter().position(|byte| *byte == b'/') else {
+        return false;
+    };
+
+    let folder = &relative_path[..folder_end];
+    let image_path = &relative_path[folder_end + 1..];
+    let file_name = image_path
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+
+    !folder.is_empty() && file_name.len() > b".jpg".len() && file_name.ends_with(b".jpg")
 }
 
 struct AppState {
@@ -973,6 +990,45 @@ mod tests {
         assert!(parse_port("abc").is_err());
     }
 
+    /// Filters directory entries and non-JPG files before building breed maps.
+    #[test]
+    fn parse_manifest_keeps_only_jpg_files_in_breed_folders() {
+        let manifest = b"dog-api-images/\0\
+            dog-api-images//bad.jpg\0\
+            dog-api-images/beagle/notes.txt\0\
+            dog-api-images/beagle/\0\
+            dog-api-images/beagle.jpg\0\
+            dog-api-images/beagle/solo.jpg\0\
+            dog-api-images/beagle-english/sub.jpg\0";
+
+        let paths = parse_manifest(manifest);
+
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("dog-api-images/beagle/solo.jpg"),
+                PathBuf::from("dog-api-images/beagle-english/sub.jpg"),
+            ]
+        );
+        assert_eq!(
+            build_breed_map(&paths),
+            BTreeMap::from([("beagle".to_string(), vec!["english".to_string()])])
+        );
+        assert_eq!(
+            build_breed_image_map(&paths)
+                .get("beagle")
+                .map(Vec::as_slice),
+            Some(&[0, 1][..])
+        );
+        assert_eq!(
+            build_sub_breed_image_map(&paths)
+                .get("beagle")
+                .and_then(|sub_breeds| sub_breeds.get("english"))
+                .map(Vec::as_slice),
+            Some(&[1][..])
+        );
+    }
+
     /// Verifies that alphabetic breed segments are accepted and lowercased.
     #[test]
     fn normalize_breed_segment_accepts_and_normalizes_ascii_letters() {
@@ -1051,10 +1107,6 @@ fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
             continue;
         };
 
-        if folder.is_empty() {
-            continue;
-        }
-
         let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
             panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
         });
@@ -1085,10 +1137,6 @@ fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
         let Some(folder) = trimmed.split('/').next() else {
             continue;
         };
-
-        if folder.is_empty() {
-            continue;
-        }
 
         let (breed, _) = parse_breed_folder(folder).unwrap_or_else(|error| {
             panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
