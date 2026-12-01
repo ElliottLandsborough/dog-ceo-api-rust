@@ -402,14 +402,7 @@ async fn breed_images_endpoint(
             status: "success",
         })
         .into_response()),
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        _ => Err(main_breed_not_found()),
     }
 }
 
@@ -433,14 +426,7 @@ async fn random_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        _ => Err(main_breed_not_found()),
     }
 }
 
@@ -476,14 +462,7 @@ async fn random_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        _ => Err(main_breed_not_found()),
     }
 }
 
@@ -502,14 +481,7 @@ async fn list_sub_breeds_endpoint(
             status: "success",
         })
         .into_response()),
-        None => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        None => Err(main_breed_not_found()),
     }
 }
 
@@ -533,22 +505,8 @@ async fn random_sub_breed_endpoint(
             })
             .into_response())
         }
-        Some(_) => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (no sub breeds exist for this main breed)",
-                code: 404,
-            }),
-        )),
-        None => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        Some(_) => Err(no_sub_breeds()),
+        None => Err(main_breed_not_found()),
     }
 }
 
@@ -584,22 +542,8 @@ async fn random_sub_breeds_endpoint(
             })
             .into_response())
         }
-        Some(_) => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (no sub breeds exist for this main breed)",
-                code: 404,
-            }),
-        )),
-        None => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (main breed does not exist)",
-                code: 404,
-            }),
-        )),
+        Some(_) => Err(no_sub_breeds()),
+        None => Err(main_breed_not_found()),
     }
 }
 
@@ -656,14 +600,7 @@ async fn random_sub_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (sub breed does not exist)",
-                code: 404,
-            }),
-        )),
+        _ => Err(sub_breed_not_found()),
     }
 }
 
@@ -714,14 +651,7 @@ async fn random_sub_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (sub breed does not exist)",
-                code: 404,
-            }),
-        )),
+        _ => Err(sub_breed_not_found()),
     }
 }
 
@@ -735,14 +665,7 @@ async fn breed_info_endpoint(
     };
 
     if state.breeds_lookup.contains_key(breed.as_ref()) {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(NotFoundWithCodeResponse {
-                status: "error",
-                message: "Breed not found (No info file for this breed exists)",
-                code: 404,
-            }),
-        ));
+        return Err(breed_info_not_found());
     }
 
     Err(main_breed_not_found())
@@ -768,14 +691,7 @@ async fn sub_breed_info_endpoint(
         return Err(sub_breed_not_found());
     }
 
-    Err((
-        StatusCode::NOT_FOUND,
-        Json(NotFoundWithCodeResponse {
-            status: "error",
-            message: "Breed not found (No info file for this breed exists)",
-            code: 404,
-        }),
-    ))
+    Err(breed_info_not_found())
 }
 
 /// Converts a manifest path string into its public Dog CEO image URL.
@@ -904,6 +820,30 @@ fn sub_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
         Json(NotFoundWithCodeResponse {
             status: "error",
             message: "Breed not found (sub breed does not exist)",
+            code: 404,
+        }),
+    )
+}
+
+/// Creates the standard 404 response when a main breed has no sub-breeds.
+fn no_sub_breeds() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(NotFoundWithCodeResponse {
+            status: "error",
+            message: "Breed not found (no sub breeds exist for this main breed)",
+            code: 404,
+        }),
+    )
+}
+
+/// Creates the standard 404 response when breed metadata is unavailable.
+fn breed_info_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(NotFoundWithCodeResponse {
+            status: "error",
+            message: "Breed not found (No info file for this breed exists)",
             code: 404,
         }),
     )
@@ -1333,6 +1273,24 @@ mod tests {
             "Breed not found (sub breed does not exist)"
         );
         assert_eq!(sub_body.code, 404);
+
+        let (no_sub_status, Json(no_sub_body)) = no_sub_breeds();
+        assert_eq!(no_sub_status, StatusCode::NOT_FOUND);
+        assert_eq!(no_sub_body.status, "error");
+        assert_eq!(
+            no_sub_body.message,
+            "Breed not found (no sub breeds exist for this main breed)"
+        );
+        assert_eq!(no_sub_body.code, 404);
+
+        let (info_status, Json(info_body)) = breed_info_not_found();
+        assert_eq!(info_status, StatusCode::NOT_FOUND);
+        assert_eq!(info_body.status, "error");
+        assert_eq!(
+            info_body.message,
+            "Breed not found (No info file for this breed exists)"
+        );
+        assert_eq!(info_body.code, 404);
 
         let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
         assert_eq!(fallback_status, StatusCode::NOT_FOUND);
