@@ -26,7 +26,6 @@ type UrlId = usize;
 
 // Embedded at compile time. File is no longer needed at runtime.
 const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
-const MAX_COUNT_INPUT_LEN: usize = 32;
 const DEFAULT_PORT: u16 = 3000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -512,7 +511,7 @@ async fn random_sub_breeds_endpoint(
     let Some(breed) = normalize_breed_segment(&breed) else {
         return Err(main_breed_not_found());
     };
-    let count = parse_sub_breed_random_count(&count);
+    let count = parse_count_or_default_one(&count);
 
     match state.breeds_lookup.get(breed.as_ref()) {
         Some(sub_breeds) if !sub_breeds.is_empty() => {
@@ -687,71 +686,15 @@ fn to_public_url(path: &str) -> String {
     format!("https://images.dog.ceo/breeds/{trimmed}")
 }
 
-/// Parses a positive decimal count; malformed, zero, negative, or oversized input becomes one.
+/// Parses an unsigned decimal count; malformed, zero, or out-of-range input becomes one.
 fn parse_count_or_default_one(value: &str) -> usize {
-    if value.len() > MAX_COUNT_INPUT_LEN {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return 1;
     }
 
-    let b = value.as_bytes();
-    let (mut i, neg) = match b.first().copied() {
-        Some(b'+') => (1, false),
-        Some(b'-') => (1, true),
-        Some(_) => (0, false),
-        None => return 1,
-    };
-    if i == b.len() {
-        return 1;
-    }
-    let mut n = 0usize;
-    while i < b.len() {
-        let d = b[i].wrapping_sub(b'0');
-        if d > 9 {
-            return 1;
-        }
-        n = match n.checked_mul(10).and_then(|v| v.checked_add(d as usize)) {
-            Some(v) if v <= isize::MAX as usize || neg && v == isize::MAX as usize + 1 => v,
-            _ => return 1,
-        };
-        i += 1;
-    }
-    if neg || n == 0 { 1 } else { n }
-}
-
-/// Parses a sub-breed count, treating negative values as the API's default of ten.
-fn parse_sub_breed_random_count(value: &str) -> usize {
-    if value.len() > MAX_COUNT_INPUT_LEN {
-        return 1;
-    }
-
-    let b = value.as_bytes();
-    let (mut i, neg) = match b.first().copied() {
-        Some(b'+') => (1, false),
-        Some(b'-') => (1, true),
-        Some(_) => (0, false),
-        None => return 1,
-    };
-    if i == b.len() {
-        return 1;
-    }
-    let mut n = 0usize;
-    while i < b.len() {
-        let d = b[i].wrapping_sub(b'0');
-        if d > 9 {
-            return 1;
-        }
-        n = match n.checked_mul(10).and_then(|v| v.checked_add(d as usize)) {
-            Some(v) if v <= isize::MAX as usize || neg && v == isize::MAX as usize + 1 => v,
-            _ => return 1,
-        };
-        i += 1;
-    }
-    if neg {
-        if n == 0 { 1 } else { 10 }
-    } else if n == 0 {
-        1
-    } else {
-        n
+    match value.parse::<usize>() {
+        Ok(count) if count > 0 => count,
+        _ => 1,
     }
 }
 
@@ -1089,8 +1032,12 @@ mod tests {
         assert_eq!(parse_count_or_default_one("7"), 7);
         assert_eq!(parse_count_or_default_one("0"), 1);
         assert_eq!(parse_count_or_default_one("-5"), 1);
+        assert_eq!(parse_count_or_default_one("+5"), 1);
         assert_eq!(parse_count_or_default_one("abc"), 1);
         assert_eq!(parse_count_or_default_one("1e10"), 1);
+
+        let long_with_leading_zeroes = format!("{}7", "0".repeat(40));
+        assert_eq!(parse_count_or_default_one(&long_with_leading_zeroes), 7);
 
         let huge = "9".repeat(500);
         assert_eq!(parse_count_or_default_one(&huge), 1);
@@ -1144,20 +1091,6 @@ mod tests {
             .count();
 
         assert!((4_500..5_500).contains(&hits));
-    }
-
-    /// Covers the special negative-count behavior used for random sub-breeds.
-    #[test]
-    fn parse_sub_breed_random_count_behaves_as_expected() {
-        assert_eq!(parse_sub_breed_random_count("1"), 1);
-        assert_eq!(parse_sub_breed_random_count("12"), 12);
-        assert_eq!(parse_sub_breed_random_count("0"), 1);
-        assert_eq!(parse_sub_breed_random_count("-1"), 10);
-        assert_eq!(parse_sub_breed_random_count("-999"), 10);
-        assert_eq!(parse_sub_breed_random_count("abc"), 1);
-
-        let huge = "9".repeat(500);
-        assert_eq!(parse_sub_breed_random_count(&huge), 1);
     }
 
     /// Accepts valid TCP ports and rejects empty, zero, malformed, or out-of-range values.
