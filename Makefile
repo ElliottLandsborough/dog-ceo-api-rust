@@ -35,7 +35,7 @@ IMAGES_REPO ?= https://github.com/jigsawpieces/dog-api-images.git
 .PHONY: help check test headers build build-release run run-prod parity parity-start clean \
 	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader upload-r2 require-r2-config save-static-image save-runtime save-image \
 	send-image run-remote run-remote-static run-remote-images deploy-to-production delete-local-tars remote-logs remote-logs-static remote-logs-images \
-	deploy-to-host
+	deploy-to-host compare-subbreed-outputs
 
 help:
 	@echo "Available targets:"
@@ -48,6 +48,7 @@ help:
 	@echo "  make run-prod      - run ./run-prod.sh"
 	@echo "  make parity        - run parity checks against an already running local server"
 	@echo "  make parity-start  - start local server, run parity checks, then stop server"
+	@echo "  make compare-subbreed-outputs - start local server and diff sub-breed edge cases against prod"
 	@echo "  make clean         - cargo clean"
 	@echo "  make fetch-images        - one-time clone of dog-api-images into $(TEMPIMAGES_DIR)"
 	@echo "  make refresh-images      - update existing $(TEMPIMAGES_DIR) with latest upstream"
@@ -220,7 +221,7 @@ stop-remote-static:
 
 run-remote-images: run-remote-static
 
-deploy-to-production: headers test save-runtime-image send-image run-remote delete-local-tars
+deploy-to-production: compare-subbreed-outputs parity-start headers test save-runtime-image send-image run-remote delete-local-tars
 
 remote-logs:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(APP_BASENAME)"
@@ -229,3 +230,9 @@ remote-logs-static:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(IMAGES_CONTAINER_NAME)"
 
 remote-logs-images: remote-logs-static
+
+LOCAL  ?= http://localhost:3000
+REMOTE ?= https://dog.ceo
+
+compare-subbreed-outputs: ## Compare the local server with prod
+	@bash scripts/compare_subbreeds_local_remote.sh $(LOCAL) $(REMOTE)

@@ -9,4 +9,4 @@ echo "Building release binary..."
 cargo build --release
 
 echo "Running release binary..."
-exec "${SCRIPT_DIR}/target/release/dog-ceo-rust" "$@"
+exec "${SCRIPT_DIR}/target/release/dog-ceo-api-rust" "$@"
