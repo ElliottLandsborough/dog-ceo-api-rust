@@ -307,7 +307,7 @@ async fn list_multiple_sub_breeds(
                 .into_response();
         }
     };
-    if breeds.is_empty() || breeds.iter().any(String::is_empty) {
+    if breeds.is_empty() || breeds.iter().any(Vec::is_empty) {
         return multi_breed_error(
             StatusCode::BAD_REQUEST,
             "Query parameter 'breeds' is required and each value must be nonempty".to_string(),
@@ -327,7 +327,10 @@ async fn list_multiple_sub_breeds(
 }
 
 /// Reads repeated `breeds` values from a URL-encoded query string.
-fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<String>, &'static str> {
+///
+/// Values are returned as raw decoded bytes rather than `String`s, so a value that
+/// is not valid UTF-8 can still be reported exactly as sent instead of as U+FFFD.
+fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<Vec<u8>>, &'static str> {
     let Some(query) = query else {
         return Ok(Vec::new());
     };
@@ -336,8 +339,15 @@ fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<String>, &'sta
     }
 
     let mut breeds = Vec::new();
-    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        if key != "breeds" {
+    for pair in query.as_bytes().split(|&b| b == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.iter().position(|&b| b == b'=') {
+            Some(eq) => (&pair[..eq], &pair[eq + 1..]),
+            None => (pair, &[][..]),
+        };
+        if percent_decode_form(key) != b"breeds" {
             continue;
         }
         if breeds.len() == MAX_MULTI_BREED_VALUES {
@@ -345,21 +355,64 @@ fn parse_multiple_breeds_query(query: Option<&str>) -> Result<Vec<String>, &'sta
         }
         // Surrounding whitespace is ignored, like letter case. A whitespace-only
         // value becomes empty and is rejected as a 400 by the caller.
-        breeds.push(value.trim().to_owned());
+        breeds.push(trim_breed_value(percent_decode_form(value)));
     }
 
     Ok(breeds)
 }
 
+/// Decodes `application/x-www-form-urlencoded` bytes: `+` becomes a space and `%XX`
+/// becomes the byte it names. A `%` not followed by two hex digits is kept literally,
+/// matching `form_urlencoded`. Unlike `form_urlencoded`, invalid UTF-8 is preserved.
+fn percent_decode_form(input: &[u8]) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                if let (Some(hi), Some(lo)) = (
+                    input.get(i + 1).copied().and_then(hex),
+                    input.get(i + 2).copied().and_then(hex),
+                ) {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Trims surrounding whitespace: Unicode whitespace when the value is valid UTF-8,
+/// ASCII whitespace otherwise.
+fn trim_breed_value(value: Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(&value) {
+        Ok(text) => text.trim().as_bytes().to_vec(),
+        Err(_) => value.trim_ascii().to_vec(),
+    }
+}
+
 /// Resolves each requested breed to its sub-breeds, failing the entire request on invalid input.
 fn collect_sub_breeds<'a>(
     breeds_lookup: &'a FastMap<String, Vec<String>>,
-    breeds: &[String],
+    breeds: &[Vec<u8>],
 ) -> Result<BTreeMap<String, &'a [String]>, (StatusCode, Json<MultiBreedErrorResponse>)> {
     let mut message = BTreeMap::new();
 
     for breed in breeds {
-        let Some(normalized) = normalize_breed_segment(breed) else {
+        let Some(normalized) = std::str::from_utf8(breed)
+            .ok()
+            .and_then(normalize_breed_segment)
+        else {
             return Err(multi_breed_error(
                 StatusCode::NOT_FOUND,
                 INVALID_MULTI_BREED_MESSAGE.to_string(),
@@ -401,18 +454,45 @@ fn multi_breed_error(
 ///
 /// The output only contains `A-Z a-z 0-9 - . _ ~ %`, so it is safe to echo back,
 /// but unlike stripping characters it stays faithful to what the client sent.
-/// It is capped at `MAX_INVALID_BREED_DISPLAY_LEN` bytes without splitting an escape.
-fn sanitize_invalid_breed(breed: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+/// It is capped at `MAX_INVALID_BREED_DISPLAY_LEN` bytes and is only cut between
+/// whole characters, so it never ends in a partial escape or a partial UTF-8 sequence.
+/// Bytes that are not valid UTF-8 are encoded one at a time, exactly as received.
+fn sanitize_invalid_breed(breed: &[u8]) -> String {
     let mut out = String::with_capacity(MAX_INVALID_BREED_DISPLAY_LEN);
+    let mut utf8 = [0u8; 4];
 
-    for byte in breed.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        let needed = if unreserved { 1 } else { 3 };
-        if out.len() + needed > MAX_INVALID_BREED_DISPLAY_LEN {
-            break;
+    for chunk in breed.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if !push_encoded(&mut out, ch.encode_utf8(&mut utf8).as_bytes()) {
+                return out;
+            }
         }
-        if unreserved {
+        for &byte in chunk.invalid() {
+            if !push_encoded(&mut out, &[byte]) {
+                return out;
+            }
+        }
+    }
+
+    out
+}
+
+/// Appends one character's bytes, percent-encoded, if the whole character fits within
+/// the display limit. Returns `false` (appending nothing) when it does not fit.
+fn push_encoded(out: &mut String, bytes: &[u8]) -> bool {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let is_unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+
+    let needed: usize = bytes
+        .iter()
+        .map(|&b| if is_unreserved(b) { 1 } else { 3 })
+        .sum();
+    if out.len() + needed > MAX_INVALID_BREED_DISPLAY_LEN {
+        return false;
+    }
+
+    for &byte in bytes {
+        if is_unreserved(byte) {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -420,8 +500,7 @@ fn sanitize_invalid_breed(breed: &str) -> String {
             out.push(HEX[usize::from(byte & 0x0F)] as char);
         }
     }
-
-    out
+    true
 }
 
 /// Returns one uniformly selected main breed, or an error if none are loaded.
@@ -1254,15 +1333,15 @@ mod tests {
         assert_eq!(
             parse_multiple_breeds_query(Some("breeds=bulldog&ignored=value&breeds=retriever"))
                 .unwrap(),
-            vec!["bulldog".to_string(), "retriever".to_string()]
+            vec![b"bulldog".to_vec(), b"retriever".to_vec()]
         );
         assert_eq!(
             parse_multiple_breeds_query(Some("breeds=%62ulldog")).unwrap(),
-            vec!["bulldog".to_string()]
+            vec![b"bulldog".to_vec()]
         );
         assert_eq!(
             parse_multiple_breeds_query(Some("breeds=%ZZ")).unwrap(),
-            vec!["%ZZ".to_string()]
+            vec![b"%ZZ".to_vec()]
         );
     }
 
@@ -1372,31 +1451,99 @@ mod tests {
 
     #[test]
     fn sanitize_invalid_breed_percent_encodes_without_losing_information() {
-        assert_eq!(sanitize_invalid_breed("notadog"), "notadog");
-        assert_eq!(sanitize_invalid_breed("bull dog"), "bull%20dog");
-        assert_eq!(sanitize_invalid_breed("bull&dog"), "bull%26dog");
+        assert_eq!(sanitize_invalid_breed("notadog".as_bytes()), "notadog");
+        assert_eq!(sanitize_invalid_breed("bull dog".as_bytes()), "bull%20dog");
+        assert_eq!(sanitize_invalid_breed("bull&dog".as_bytes()), "bull%26dog");
         assert_eq!(
-            sanitize_invalid_breed("bulldog,retriever"),
+            sanitize_invalid_breed("bulldog,retriever".as_bytes()),
             "bulldog%2Cretriever"
         );
-        assert_eq!(sanitize_invalid_breed("<script>"), "%3Cscript%3E");
-        assert_eq!(sanitize_invalid_breed("a\r\nb"), "a%0D%0Ab");
-        assert_eq!(sanitize_invalid_breed("\0"), "%00");
-        assert_eq!(sanitize_invalid_breed("🐶"), "%F0%9F%90%B6");
-        assert_eq!(sanitize_invalid_breed("bulld\u{43e}g"), "bulld%D0%BEg");
+        assert_eq!(
+            sanitize_invalid_breed("<script>".as_bytes()),
+            "%3Cscript%3E"
+        );
+        assert_eq!(sanitize_invalid_breed("a\r\nb".as_bytes()), "a%0D%0Ab");
+        assert_eq!(sanitize_invalid_breed("\0".as_bytes()), "%00");
+        assert_eq!(sanitize_invalid_breed("🐶".as_bytes()), "%F0%9F%90%B6");
+        assert_eq!(
+            sanitize_invalid_breed("bulld\u{43e}g".as_bytes()),
+            "bulld%D0%BEg"
+        );
     }
 
     #[test]
     fn sanitize_invalid_breed_truncates_without_splitting_an_escape() {
         // 48 plain bytes leave room for 2 more, which is not enough for "%20".
         let value = format!("{} x", "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN - 2));
-        let shown = sanitize_invalid_breed(&value);
+        let shown = sanitize_invalid_breed(value.as_bytes());
         assert_eq!(shown, "a".repeat(MAX_INVALID_BREED_DISPLAY_LEN - 2));
 
-        let shown = sanitize_invalid_breed(&"💥".repeat(100));
+        let shown = sanitize_invalid_breed("💥".repeat(100).as_bytes());
         assert!(shown.len() <= MAX_INVALID_BREED_DISPLAY_LEN);
         assert_eq!(shown.len() % 3, 0);
         assert!(shown.starts_with("%F0%9F%92%A5"));
+    }
+
+    #[test]
+    fn sanitize_invalid_breed_truncates_only_between_whole_characters() {
+        // Full-width letters are 3 bytes each (9 encoded chars), so 5 fit in 50
+        // and the 6th must be dropped whole, not cut after its first byte.
+        let shown = sanitize_invalid_breed("ｂｕｌｌｄｏｇ".as_bytes());
+        assert_eq!(shown, "%EF%BD%82%EF%BD%95%EF%BD%8C%EF%BD%8C%EF%BD%84");
+
+        let decoded = percent_decode_form(shown.as_bytes());
+        assert!(std::str::from_utf8(&decoded).is_ok());
+    }
+
+    #[test]
+    fn sanitize_invalid_breed_preserves_invalid_utf8_bytes() {
+        assert_eq!(sanitize_invalid_breed(&[0xFF, 0xFE, 0xFD]), "%FF%FE%FD");
+        assert_eq!(sanitize_invalid_breed(&[0xC0, 0xAF]), "%C0%AF");
+        assert_eq!(sanitize_invalid_breed(b"ab\xFFcd"), "ab%FFcd");
+    }
+
+    #[test]
+    fn percent_decode_form_matches_form_urlencoded_for_valid_input() {
+        for input in [
+            "bulldog",
+            "bull+dog",
+            "bull%20dog",
+            "%62ulldog",
+            "%ZZ",
+            "bulldog%",
+            "bull%2",
+            "%F0%9F%90%B6",
+            "a%2Bb",
+        ] {
+            let ours = percent_decode_form(input.as_bytes());
+            let theirs: String = form_urlencoded::parse(format!("k={input}").as_bytes())
+                .next()
+                .unwrap()
+                .1
+                .into_owned();
+            assert_eq!(ours, theirs.as_bytes(), "{input}");
+        }
+        assert_eq!(percent_decode_form(b"%ff%FE"), vec![0xFF, 0xFE]);
+    }
+
+    #[tokio::test]
+    async fn list_multiple_sub_breeds_reports_invalid_utf8_exactly() {
+        for (query, expected) in [
+            ("breeds=%ff%fe%fd", "%FF%FE%FD"),
+            ("breeds=%c0%af", "%C0%AF"),
+            ("breeds=bulldog&breeds=%20bull%ffdog%20", "bull%FFdog"),
+        ] {
+            let uri = format!("/breeds/list/subbreeds?{query}");
+            let response = list_multiple_sub_breeds(
+                State(multi_breed_test_state()),
+                multi_breed_request(&uri),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{query}");
+            let body = response_json(response).await;
+            assert_eq!(body["invalid_breed"], expected, "{query}");
+        }
     }
 
     #[tokio::test]
