@@ -882,8 +882,7 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 async fn run_server() {
     let (manifest_images, non_jpg_files) = parse_manifest(MANIFEST_BYTES);
     let breeds = build_breed_map(&manifest_images);
-    let breeds_lookup: FastMap<String, Vec<String>> =
-        breeds.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let breed_count = breeds.len();
     let main_breeds: Vec<String> = breeds.keys().cloned().collect();
     let list_all_breeds_json = Bytes::from(
         serde_json::to_vec(&BreedListRefResponse {
@@ -899,13 +898,14 @@ async fn run_server() {
         })
         .expect("serialize cached /breeds/list response"),
     );
+    let breeds_lookup: FastMap<String, Vec<String>> = breeds.into_iter().collect();
     let (breed_images, main_breed_images) =
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
     let sub_breed_images = build_sub_breed_image_map(&manifest_images);
     let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
     println!("Skipped {non_jpg_files} manifest files that aren't .jpg");
     println!("Loaded {} manifest entries", urls.len());
-    println!("Loaded {} breeds", breeds.len());
+    println!("Loaded {breed_count} breeds");
 
     let state = AppState {
         urls,
