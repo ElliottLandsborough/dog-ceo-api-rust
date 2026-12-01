@@ -27,6 +27,7 @@ type UrlId = usize;
 // Embedded at compile time. File is no longer needed at runtime.
 const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
 const DEFAULT_PORT: u16 = 3000;
+const MAX_RANDOM_IMAGES_PER_REQUEST: usize = 1_000;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestImage {
@@ -236,7 +237,9 @@ fn sample_breed_images<'a>(
 /// Returns a capped number of distinct random image URLs across breeds.
 async fn random_images(Path(count): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let count = parse_count_or_default_one(&count);
-    let capped = count.min(1_000).min(state.urls.len());
+    let capped = count
+        .min(MAX_RANDOM_IMAGES_PER_REQUEST)
+        .min(state.urls.len());
     let mut rng = fastrand::Rng::new();
     let urls = sample_breed_images(&mut rng, &state.main_breed_images, &state.urls, capped);
 
@@ -437,7 +440,7 @@ async fn random_breed_images_endpoint(
 
     match get_breed_images(&state, breed.as_ref()) {
         Some(images) if !images.is_empty() => {
-            let capped = count.min(1_000).min(images.len());
+            let capped = count.min(MAX_RANDOM_IMAGES_PER_REQUEST).min(images.len());
             let selected = if capped == 1 {
                 pick_random_ref(images)
                     .map(|&i| vec![state.urls[i].as_str()])
@@ -619,7 +622,7 @@ async fn random_sub_breed_images_endpoint(
 
     match maybe_images {
         Some(images) if !images.is_empty() => {
-            let capped = count.min(1_000).min(images.len());
+            let capped = count.min(MAX_RANDOM_IMAGES_PER_REQUEST).min(images.len());
             let selected = if capped == 1 {
                 pick_random_ref(images)
                     .map(|&i| vec![state.urls[i].as_str()])
