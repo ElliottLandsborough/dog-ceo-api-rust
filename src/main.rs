@@ -921,198 +921,6 @@ async fn not_found_fallback() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::SeedableRng;
-
-    /// Covers valid counts and inputs that must fall back to one.
-    #[test]
-    fn parse_count_or_default_one_behaves_as_expected() {
-        assert_eq!(parse_count_or_default_one("1"), 1);
-        assert_eq!(parse_count_or_default_one("7"), 7);
-        assert_eq!(parse_count_or_default_one("0"), 1);
-        assert_eq!(parse_count_or_default_one("-5"), 1);
-        assert_eq!(parse_count_or_default_one("abc"), 1);
-        assert_eq!(parse_count_or_default_one("1e10"), 1);
-
-        let huge = "9".repeat(500);
-        assert_eq!(parse_count_or_default_one(&huge), 1);
-    }
-
-    /// Ensures sampling returns no duplicate URLs and never exceeds available images.
-    #[test]
-    fn sample_breed_images_returns_unique_urls_up_to_available_count() {
-        let breeds = vec![vec![0, 1, 2], vec![3]];
-        let urls = vec![
-            "a-1".to_string(),
-            "a-2".to_string(),
-            "a-3".to_string(),
-            "b-1".to_string(),
-        ];
-        let mut rng = SmallRng::seed_from_u64(42);
-
-        let selected = sample_breed_images(&mut rng, &breeds, &urls, 10);
-
-        assert_eq!(selected.len(), urls.len());
-        assert_eq!(
-            selected.iter().collect::<BTreeSet<_>>().len(),
-            selected.len()
-        );
-    }
-
-    /// Checks that a breed with one image is as likely as a breed with many images.
-    #[test]
-    fn single_pick_is_uniform_over_breeds_not_images() {
-        let urls: Vec<String> = (0..101).map(|i| i.to_string()).collect();
-        let breeds = vec![(0..100).collect(), vec![100]];
-        let mut rng = SmallRng::seed_from_u64(42);
-
-        let hits = (0..10_000)
-            .filter(|_| sample_breed_images(&mut rng, &breeds, &urls, 1)[0] == "100")
-            .count();
-
-        assert!((4_500..5_500).contains(&hits));
-    }
-
-    /// Covers the special negative-count behavior used for random sub-breeds.
-    #[test]
-    fn parse_sub_breed_random_count_behaves_as_expected() {
-        assert_eq!(parse_sub_breed_random_count("1"), 1);
-        assert_eq!(parse_sub_breed_random_count("12"), 12);
-        assert_eq!(parse_sub_breed_random_count("0"), 1);
-        assert_eq!(parse_sub_breed_random_count("-1"), 10);
-        assert_eq!(parse_sub_breed_random_count("-999"), 10);
-        assert_eq!(parse_sub_breed_random_count("abc"), 1);
-
-        let huge = "9".repeat(500);
-        assert_eq!(parse_sub_breed_random_count(&huge), 1);
-    }
-
-    /// Accepts valid TCP ports and rejects empty, zero, malformed, or out-of-range values.
-    #[test]
-    fn parse_port_behaves_as_expected() {
-        assert_eq!(parse_port("1"), Ok(1));
-        assert_eq!(parse_port("3000"), Ok(3000));
-        assert_eq!(parse_port("65535"), Ok(65535));
-        assert!(parse_port("").is_err());
-        assert!(parse_port("0").is_err());
-        assert!(parse_port("65536").is_err());
-        assert!(parse_port("abc").is_err());
-    }
-
-    /// Filters directory entries and non-JPG files before building breed maps.
-    #[test]
-    fn parse_manifest_keeps_only_jpg_files_in_breed_folders() {
-        let manifest = b"dog-api-images/\0\
-            dog-api-images//bad.jpg\0\
-            dog-api-images/beagle/notes.txt\0\
-            dog-api-images/beagle/\0\
-            dog-api-images/beagle.jpg\0\
-            dog-api-images/beagle/solo.jpg\0\
-            dog-api-images/beagle-english/sub.jpg\0";
-
-        let images = parse_manifest(manifest);
-
-        assert_eq!(
-            images,
-            vec![
-                ManifestImage {
-                    url: "https://images.dog.ceo/breeds/beagle/solo.jpg".to_string(),
-                    breed: "beagle".to_string(),
-                    sub_breed: None,
-                },
-                ManifestImage {
-                    url: "https://images.dog.ceo/breeds/beagle-english/sub.jpg".to_string(),
-                    breed: "beagle".to_string(),
-                    sub_breed: Some("english".to_string()),
-                },
-            ]
-        );
-        assert_eq!(
-            build_breed_map(&images),
-            BTreeMap::from([("beagle".to_string(), vec!["english".to_string()])])
-        );
-        assert_eq!(
-            build_breed_image_map(&images)
-                .get("beagle")
-                .map(Vec::as_slice),
-            Some(&[0, 1][..])
-        );
-        assert_eq!(
-            build_sub_breed_image_map(&images)
-                .get("beagle")
-                .and_then(|sub_breeds| sub_breeds.get("english"))
-                .map(Vec::as_slice),
-            Some(&[1][..])
-        );
-    }
-
-    /// Verifies that alphabetic breed segments are accepted and lowercased.
-    #[test]
-    fn normalize_breed_segment_accepts_and_normalizes_ascii_letters() {
-        assert_eq!(normalize_breed_segment("hound").as_deref(), Some("hound"));
-        assert_eq!(normalize_breed_segment("HOUND").as_deref(), Some("hound"));
-        assert_eq!(normalize_breed_segment("German").as_deref(), Some("german"));
-    }
-
-    /// Accepts valid breed folders and rejects names incompatible with route segments.
-    #[test]
-    fn parse_breed_folder_enforces_route_segment_rules() {
-        assert_eq!(
-            parse_breed_folder("danishswedish-farmdog"),
-            Ok(("danishswedish", Some("farmdog")))
-        );
-        assert_eq!(parse_breed_folder("beagle"), Ok(("beagle", None)));
-        assert!(parse_breed_folder("breed-sub-breed").is_err());
-        assert!(parse_breed_folder("German-shepherd").is_err());
-        assert!(parse_breed_folder("breed-list").is_err());
-        assert!(parse_breed_folder("images").is_err());
-        assert!(parse_breed_folder(&"a".repeat(MAX_BREED_SEGMENT_LEN + 1)).is_err());
-    }
-
-    /// Rejects empty, nonalphabetic, non-ASCII, and overlong breed segments.
-    #[test]
-    fn normalize_breed_segment_rejects_invalid_inputs() {
-        assert_eq!(normalize_breed_segment(""), None);
-        assert_eq!(normalize_breed_segment("hound123"), None);
-        assert_eq!(normalize_breed_segment("hound-afghan"), None);
-        assert_eq!(normalize_breed_segment("hound/afghan"), None);
-        assert_eq!(normalize_breed_segment("💥"), None);
-
-        let too_long = "a".repeat(MAX_BREED_SEGMENT_LEN + 1);
-        assert_eq!(normalize_breed_segment(&too_long), None);
-    }
-
-    /// Checks the status and response bodies returned by the not-found handlers.
-    #[tokio::test]
-    async fn not_found_helpers_return_expected_payloads() {
-        let (main_status, Json(main_body)) = main_breed_not_found();
-        assert_eq!(main_status, StatusCode::NOT_FOUND);
-        assert_eq!(main_body.status, "error");
-        assert_eq!(
-            main_body.message,
-            "Breed not found (main breed does not exist)"
-        );
-        assert_eq!(main_body.code, 404);
-
-        let (sub_status, Json(sub_body)) = sub_breed_not_found();
-        assert_eq!(sub_status, StatusCode::NOT_FOUND);
-        assert_eq!(sub_body.status, "error");
-        assert_eq!(
-            sub_body.message,
-            "Breed not found (sub breed does not exist)"
-        );
-        assert_eq!(sub_body.code, 404);
-
-        let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
-        assert_eq!(fallback_status, StatusCode::NOT_FOUND);
-        assert_eq!(fallback_body.status, "error");
-        assert_eq!(fallback_body.message, "Not found");
-        assert_eq!(fallback_body.code, 404);
-    }
-}
-
 /// Builds an ordered mapping from each main breed to its distinct sorted sub-breeds.
 fn build_breed_map(images: &[ManifestImage]) -> BTreeMap<String, Vec<String>> {
     let mut temp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1340,4 +1148,196 @@ fn main() {
         .expect("failed to build tokio runtime");
 
     runtime.block_on(run_server());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    /// Covers valid counts and inputs that must fall back to one.
+    #[test]
+    fn parse_count_or_default_one_behaves_as_expected() {
+        assert_eq!(parse_count_or_default_one("1"), 1);
+        assert_eq!(parse_count_or_default_one("7"), 7);
+        assert_eq!(parse_count_or_default_one("0"), 1);
+        assert_eq!(parse_count_or_default_one("-5"), 1);
+        assert_eq!(parse_count_or_default_one("abc"), 1);
+        assert_eq!(parse_count_or_default_one("1e10"), 1);
+
+        let huge = "9".repeat(500);
+        assert_eq!(parse_count_or_default_one(&huge), 1);
+    }
+
+    /// Ensures sampling returns no duplicate URLs and never exceeds available images.
+    #[test]
+    fn sample_breed_images_returns_unique_urls_up_to_available_count() {
+        let breeds = vec![vec![0, 1, 2], vec![3]];
+        let urls = vec![
+            "a-1".to_string(),
+            "a-2".to_string(),
+            "a-3".to_string(),
+            "b-1".to_string(),
+        ];
+        let mut rng = SmallRng::seed_from_u64(42);
+
+        let selected = sample_breed_images(&mut rng, &breeds, &urls, 10);
+
+        assert_eq!(selected.len(), urls.len());
+        assert_eq!(
+            selected.iter().collect::<BTreeSet<_>>().len(),
+            selected.len()
+        );
+    }
+
+    /// Checks that a breed with one image is as likely as a breed with many images.
+    #[test]
+    fn single_pick_is_uniform_over_breeds_not_images() {
+        let urls: Vec<String> = (0..101).map(|i| i.to_string()).collect();
+        let breeds = vec![(0..100).collect(), vec![100]];
+        let mut rng = SmallRng::seed_from_u64(42);
+
+        let hits = (0..10_000)
+            .filter(|_| sample_breed_images(&mut rng, &breeds, &urls, 1)[0] == "100")
+            .count();
+
+        assert!((4_500..5_500).contains(&hits));
+    }
+
+    /// Covers the special negative-count behavior used for random sub-breeds.
+    #[test]
+    fn parse_sub_breed_random_count_behaves_as_expected() {
+        assert_eq!(parse_sub_breed_random_count("1"), 1);
+        assert_eq!(parse_sub_breed_random_count("12"), 12);
+        assert_eq!(parse_sub_breed_random_count("0"), 1);
+        assert_eq!(parse_sub_breed_random_count("-1"), 10);
+        assert_eq!(parse_sub_breed_random_count("-999"), 10);
+        assert_eq!(parse_sub_breed_random_count("abc"), 1);
+
+        let huge = "9".repeat(500);
+        assert_eq!(parse_sub_breed_random_count(&huge), 1);
+    }
+
+    /// Accepts valid TCP ports and rejects empty, zero, malformed, or out-of-range values.
+    #[test]
+    fn parse_port_behaves_as_expected() {
+        assert_eq!(parse_port("1"), Ok(1));
+        assert_eq!(parse_port("3000"), Ok(3000));
+        assert_eq!(parse_port("65535"), Ok(65535));
+        assert!(parse_port("").is_err());
+        assert!(parse_port("0").is_err());
+        assert!(parse_port("65536").is_err());
+        assert!(parse_port("abc").is_err());
+    }
+
+    /// Filters directory entries and non-JPG files before building breed maps.
+    #[test]
+    fn parse_manifest_keeps_only_jpg_files_in_breed_folders() {
+        let manifest = b"dog-api-images/\0\
+            dog-api-images//bad.jpg\0\
+            dog-api-images/beagle/notes.txt\0\
+            dog-api-images/beagle/\0\
+            dog-api-images/beagle.jpg\0\
+            dog-api-images/beagle/solo.jpg\0\
+            dog-api-images/beagle-english/sub.jpg\0";
+
+        let images = parse_manifest(manifest);
+
+        assert_eq!(
+            images,
+            vec![
+                ManifestImage {
+                    url: "https://images.dog.ceo/breeds/beagle/solo.jpg".to_string(),
+                    breed: "beagle".to_string(),
+                    sub_breed: None,
+                },
+                ManifestImage {
+                    url: "https://images.dog.ceo/breeds/beagle-english/sub.jpg".to_string(),
+                    breed: "beagle".to_string(),
+                    sub_breed: Some("english".to_string()),
+                },
+            ]
+        );
+        assert_eq!(
+            build_breed_map(&images),
+            BTreeMap::from([("beagle".to_string(), vec!["english".to_string()])])
+        );
+        assert_eq!(
+            build_breed_image_map(&images)
+                .get("beagle")
+                .map(Vec::as_slice),
+            Some(&[0, 1][..])
+        );
+        assert_eq!(
+            build_sub_breed_image_map(&images)
+                .get("beagle")
+                .and_then(|sub_breeds| sub_breeds.get("english"))
+                .map(Vec::as_slice),
+            Some(&[1][..])
+        );
+    }
+
+    /// Verifies that alphabetic breed segments are accepted and lowercased.
+    #[test]
+    fn normalize_breed_segment_accepts_and_normalizes_ascii_letters() {
+        assert_eq!(normalize_breed_segment("hound").as_deref(), Some("hound"));
+        assert_eq!(normalize_breed_segment("HOUND").as_deref(), Some("hound"));
+        assert_eq!(normalize_breed_segment("German").as_deref(), Some("german"));
+    }
+
+    /// Accepts valid breed folders and rejects names incompatible with route segments.
+    #[test]
+    fn parse_breed_folder_enforces_route_segment_rules() {
+        assert_eq!(
+            parse_breed_folder("danishswedish-farmdog"),
+            Ok(("danishswedish", Some("farmdog")))
+        );
+        assert_eq!(parse_breed_folder("beagle"), Ok(("beagle", None)));
+        assert!(parse_breed_folder("breed-sub-breed").is_err());
+        assert!(parse_breed_folder("German-shepherd").is_err());
+        assert!(parse_breed_folder("breed-list").is_err());
+        assert!(parse_breed_folder("images").is_err());
+        assert!(parse_breed_folder(&"a".repeat(MAX_BREED_SEGMENT_LEN + 1)).is_err());
+    }
+
+    /// Rejects empty, nonalphabetic, non-ASCII, and overlong breed segments.
+    #[test]
+    fn normalize_breed_segment_rejects_invalid_inputs() {
+        assert_eq!(normalize_breed_segment(""), None);
+        assert_eq!(normalize_breed_segment("hound123"), None);
+        assert_eq!(normalize_breed_segment("hound-afghan"), None);
+        assert_eq!(normalize_breed_segment("hound/afghan"), None);
+        assert_eq!(normalize_breed_segment("💥"), None);
+
+        let too_long = "a".repeat(MAX_BREED_SEGMENT_LEN + 1);
+        assert_eq!(normalize_breed_segment(&too_long), None);
+    }
+
+    /// Checks the status and response bodies returned by the not-found handlers.
+    #[tokio::test]
+    async fn not_found_helpers_return_expected_payloads() {
+        let (main_status, Json(main_body)) = main_breed_not_found();
+        assert_eq!(main_status, StatusCode::NOT_FOUND);
+        assert_eq!(main_body.status, "error");
+        assert_eq!(
+            main_body.message,
+            "Breed not found (main breed does not exist)"
+        );
+        assert_eq!(main_body.code, 404);
+
+        let (sub_status, Json(sub_body)) = sub_breed_not_found();
+        assert_eq!(sub_status, StatusCode::NOT_FOUND);
+        assert_eq!(sub_body.status, "error");
+        assert_eq!(
+            sub_body.message,
+            "Breed not found (sub breed does not exist)"
+        );
+        assert_eq!(sub_body.code, 404);
+
+        let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
+        assert_eq!(fallback_status, StatusCode::NOT_FOUND);
+        assert_eq!(fallback_body.status, "error");
+        assert_eq!(fallback_body.message, "Not found");
+        assert_eq!(fallback_body.code, 404);
+    }
 }
