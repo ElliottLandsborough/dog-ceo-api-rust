@@ -11,8 +11,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use rand::RngExt;
+#[cfg(test)]
+use rand::SeedableRng;
 use rand::rngs::SmallRng;
-use rand::seq::IndexedRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -60,6 +63,7 @@ struct AppState {
     breeds_lookup: FastMap<String, Vec<String>>,
     main_breeds: Vec<String>,
     breed_images: FastMap<String, Vec<UrlId>>,
+    main_breed_images: Vec<Vec<UrlId>>,
     sub_breed_images: FastMap<String, FastMap<String, Vec<UrlId>>>,
     list_all_breeds_json: Bytes,
     list_main_breeds_json: Bytes,
@@ -140,22 +144,48 @@ async fn random_image(
     .into_response())
 }
 
+fn sample_breed_images<'a>(
+    rng: &mut SmallRng,
+    breeds: &[Vec<UrlId>],
+    urls: &'a [String],
+    count: usize,
+) -> Vec<&'a str> {
+    let mut take = vec![0usize; breeds.len()];
+    let mut open: Vec<usize> = (0..breeds.len())
+        .filter(|&breed| !breeds[breed].is_empty())
+        .collect();
+    let mut picked = 0;
+
+    while picked < count && !open.is_empty() {
+        let open_index = rng.random_range(..open.len());
+        let breed = open[open_index];
+        take[breed] += 1;
+        picked += 1;
+        if take[breed] == breeds[breed].len() {
+            open.swap_remove(open_index);
+        }
+    }
+
+    let mut selected = Vec::with_capacity(picked);
+    for (images, &count) in breeds.iter().zip(&take) {
+        if count > 0 {
+            selected.extend(
+                images
+                    .sample(rng, count)
+                    .map(|&image_id| urls[image_id].as_str()),
+            );
+        }
+    }
+    selected.shuffle(rng);
+    selected
+}
+
 async fn random_images(Path(count): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let count = parse_count_or_default_one(&count);
     let capped = count.min(1_000).min(state.urls.len());
-    let urls = if capped == 1 {
-        pick_random_ref(&state.urls)
-            .map(|s| vec![s.as_str()])
-            .unwrap_or_default()
-    } else {
-        with_fast_rng(|rng| {
-            state
-                .urls
-                .sample(rng, capped)
-                .map(String::as_str)
-                .collect::<Vec<&str>>()
-        })
-    };
+    let urls = with_fast_rng(|rng| {
+        sample_breed_images(rng, &state.main_breed_images, &state.urls, capped)
+    });
 
     Json(RandomImagesPickedRefResponse {
         message: urls,
@@ -808,6 +838,39 @@ mod tests {
     }
 
     #[test]
+    fn sample_breed_images_returns_unique_urls_up_to_available_count() {
+        let breeds = vec![vec![0, 1, 2], vec![3]];
+        let urls = vec![
+            "a-1".to_string(),
+            "a-2".to_string(),
+            "a-3".to_string(),
+            "b-1".to_string(),
+        ];
+        let mut rng = SmallRng::seed_from_u64(42);
+
+        let selected = sample_breed_images(&mut rng, &breeds, &urls, 10);
+
+        assert_eq!(selected.len(), urls.len());
+        assert_eq!(
+            selected.iter().collect::<BTreeSet<_>>().len(),
+            selected.len()
+        );
+    }
+
+    #[test]
+    fn single_pick_is_uniform_over_breeds_not_images() {
+        let urls: Vec<String> = (0..101).map(|i| i.to_string()).collect();
+        let breeds = vec![(0..100).collect(), vec![100]];
+        let mut rng = SmallRng::seed_from_u64(42);
+
+        let hits = (0..10_000)
+            .filter(|_| sample_breed_images(&mut rng, &breeds, &urls, 1)[0] == "100")
+            .count();
+
+        assert!((4_500..5_500).contains(&hits));
+    }
+
+    #[test]
     fn parse_sub_breed_random_count_behaves_as_expected() {
         assert_eq!(parse_sub_breed_random_count("1"), 1);
         assert_eq!(parse_sub_breed_random_count("12"), 12);
@@ -979,6 +1042,11 @@ async fn run_server() {
         .expect("serialize cached /breeds/list response"),
     );
     let breed_images = build_breed_image_map(&manifest_paths);
+    let main_breed_images: Vec<Vec<UrlId>> = main_breeds
+        .iter()
+        .filter_map(|breed| breed_images.get(breed).filter(|images| !images.is_empty()))
+        .cloned()
+        .collect();
     let sub_breed_images = build_sub_breed_image_map(&manifest_paths);
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {} breeds", breeds.len());
@@ -988,6 +1056,7 @@ async fn run_server() {
         breeds_lookup,
         main_breeds,
         breed_images,
+        main_breed_images,
         sub_breed_images,
         list_all_breeds_json,
         list_main_breeds_json,
