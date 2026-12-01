@@ -1,3 +1,5 @@
+mod breed_folder;
+
 use ahash::AHashMap;
 use axum::{
     Json, Router,
@@ -21,12 +23,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use breed_folder::{MAX_BREED_SEGMENT_LEN, parse_breed_folder};
+
 type FastMap<K, V> = AHashMap<K, V>;
 type UrlId = usize;
 
 // Embedded at compile time. File is no longer needed at runtime.
 const MANIFEST_BYTES: &[u8] = include_bytes!("../manifest.nul");
-const MAX_BREED_SEGMENT_LEN: usize = 64;
 const MAX_COUNT_INPUT_LEN: usize = 32;
 
 thread_local! {
@@ -940,6 +943,21 @@ mod tests {
         assert_eq!(normalize_breed_segment("German").as_deref(), Some("german"));
     }
 
+    /// Accepts valid breed folders and rejects names incompatible with route segments.
+    #[test]
+    fn parse_breed_folder_enforces_route_segment_rules() {
+        assert_eq!(
+            parse_breed_folder("danishswedish-farmdog"),
+            Ok(("danishswedish", Some("farmdog")))
+        );
+        assert_eq!(parse_breed_folder("beagle"), Ok(("beagle", None)));
+        assert!(parse_breed_folder("breed-sub-breed").is_err());
+        assert!(parse_breed_folder("German-shepherd").is_err());
+        assert!(parse_breed_folder("breed-list").is_err());
+        assert!(parse_breed_folder("images").is_err());
+        assert!(parse_breed_folder(&"a".repeat(MAX_BREED_SEGMENT_LEN + 1)).is_err());
+    }
+
     /// Rejects empty, nonalphabetic, non-ASCII, and overlong breed segments.
     #[test]
     fn normalize_breed_segment_rejects_invalid_inputs() {
@@ -993,12 +1011,16 @@ fn build_breed_map(paths: &[PathBuf]) -> BTreeMap<String, Vec<String>> {
             continue;
         }
 
-        if let Some((breed, subbreed)) = folder.split_once('-') {
+        let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
+            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
+        });
+
+        if let Some(sub_breed) = sub_breed {
             temp.entry(breed.to_string())
                 .or_default()
-                .insert(subbreed.to_string());
+                .insert(sub_breed.to_string());
         } else {
-            temp.entry(folder.to_string()).or_default();
+            temp.entry(breed.to_string()).or_default();
         }
     }
 
@@ -1024,13 +1046,11 @@ fn build_breed_image_map(paths: &[PathBuf]) -> FastMap<String, Vec<UrlId>> {
             continue;
         }
 
-        let breed = folder
-            .split_once('-')
-            .map(|(breed, _)| breed)
-            .unwrap_or(folder)
-            .to_string();
+        let (breed, _) = parse_breed_folder(folder).unwrap_or_else(|error| {
+            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
+        });
 
-        out.entry(breed).or_default().push(i);
+        out.entry(breed.to_string()).or_default().push(i);
     }
 
     out
@@ -1057,7 +1077,7 @@ fn index_breed_images(
     (breed_indices, images_by_breed)
 }
 
-/// Groups manifest image indexes by lowercase main-breed and sub-breed names.
+/// Groups manifest image indexes by the validated lowercase main-breed and sub-breed names.
 fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<String, Vec<UrlId>>> {
     let mut out: FastMap<String, FastMap<String, Vec<UrlId>>> = FastMap::new();
 
@@ -1070,12 +1090,14 @@ fn build_sub_breed_image_map(paths: &[PathBuf]) -> FastMap<String, FastMap<Strin
             continue;
         };
 
-        if let Some((breed, sub_breed)) = folder.split_once('-') {
-            let breed = breed.to_lowercase();
-            let sub_breed = sub_breed.to_lowercase();
-            out.entry(breed)
+        let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
+            panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
+        });
+
+        if let Some(sub_breed) = sub_breed {
+            out.entry(breed.to_string())
                 .or_default()
-                .entry(sub_breed)
+                .entry(sub_breed.to_string())
                 .or_default()
                 .push(i);
         }
