@@ -41,6 +41,9 @@ make parity-start
 ```bash
 make build-runtime-image
 ```
+This also refreshes the ignored local `manifest.nul` from the prepared image
+set used to build the runtime container, keeping local tests aligned with the
+deployment image set.
 
 5. Optional local static image build and local logs.
 ```bash
