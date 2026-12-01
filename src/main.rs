@@ -632,7 +632,8 @@ async fn random_sub_breed_image_endpoint(
     }
 }
 
-/// Handles the Corgi/Pembroke random-image route using the existing breed handler.
+/// Workaround for a typo in a deployed client URL: serve a Pembroke image for this
+/// exact path to prevent repeated 404s. Remove it only after that client is corrected.
 async fn random_corgi_pembroke_image_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
