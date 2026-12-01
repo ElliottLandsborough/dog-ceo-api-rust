@@ -13,9 +13,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rand::RngExt;
-use rand::rngs::SmallRng;
-use rand::seq::{IndexedRandom, SliceRandom};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -34,7 +31,7 @@ const MAX_COUNT_INPUT_LEN: usize = 32;
 const DEFAULT_PORT: u16 = 3000;
 
 thread_local! {
-    static FAST_RNG: RefCell<SmallRng> = RefCell::new(rand::make_rng());
+    static FAST_RNG: RefCell<fastrand::Rng> = RefCell::new(fastrand::Rng::new());
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,7 +44,7 @@ struct ManifestImage {
 /// Runs a random operation with this thread's reusable RNG.
 ///
 /// Keeping the generator thread-local avoids sharing it across request workers.
-fn with_fast_rng<T>(f: impl FnOnce(&mut SmallRng) -> T) -> T {
+fn with_fast_rng<T>(f: impl FnOnce(&mut fastrand::Rng) -> T) -> T {
     FAST_RNG.with(|rng| {
         let mut rng = rng.borrow_mut();
         f(&mut rng)
@@ -59,7 +56,7 @@ fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     if items.is_empty() {
         None
     } else {
-        Some(&items[fastrand::usize(..items.len())])
+        with_fast_rng(|rng| Some(&items[rng.usize(..items.len())]))
     }
 }
 
@@ -196,7 +193,7 @@ async fn random_image(
 /// Samples up to `count` unique image URLs with uniform choices among breeds that
 /// still have unselected images, then shuffles the results to avoid breed grouping.
 fn sample_breed_images<'a>(
-    rng: &mut SmallRng,
+    rng: &mut fastrand::Rng,
     breeds: &[Vec<UrlId>],
     urls: &'a [String],
     count: usize,
@@ -208,7 +205,7 @@ fn sample_breed_images<'a>(
     let mut picked = 0;
 
     while picked < count && !open.is_empty() {
-        let open_index = rng.random_range(..open.len());
+        let open_index = rng.usize(..open.len());
         let breed = open[open_index];
         take[breed] += 1;
         picked += 1;
@@ -220,14 +217,21 @@ fn sample_breed_images<'a>(
     let mut selected = Vec::with_capacity(picked);
     for (images, &take_from_breed) in breeds.iter().zip(&take) {
         if take_from_breed > 0 {
-            selected.extend(
-                images
-                    .sample(rng, take_from_breed)
-                    .map(|&image_id| urls[image_id].as_str()),
-            );
+            if take_from_breed == images.len() {
+                selected.extend(images.iter().map(|&image_id| urls[image_id].as_str()));
+            } else if take_from_breed == 1 {
+                let index = rng.usize(..images.len());
+                selected.push(urls[images[index]].as_str());
+            } else {
+                selected.extend(
+                    rng.choose_multiple(images.iter().copied(), take_from_breed)
+                        .into_iter()
+                        .map(|image_id| urls[image_id].as_str()),
+                );
+            }
         }
     }
-    selected.shuffle(rng);
+    rng.shuffle(&mut selected);
     selected
 }
 
@@ -286,17 +290,15 @@ async fn random_main_breeds(
 ) -> Response {
     let count = parse_count_or_default_one(&count);
     let capped = count.min(state.main_breeds.len());
-    let selected = if capped == 1 {
+    let selected = if capped == 0 {
+        Vec::new()
+    } else if capped == 1 {
         pick_random_ref(&state.main_breeds)
             .map(|s| vec![s.as_str()])
             .unwrap_or_default()
     } else {
         with_fast_rng(|rng| {
-            state
-                .main_breeds
-                .sample(rng, capped)
-                .map(String::as_str)
-                .collect::<Vec<&str>>()
+            rng.choose_multiple(state.main_breeds.iter().map(String::as_str), capped)
         })
     };
 
@@ -334,13 +336,13 @@ async fn random_all_breeds_count(
     let count = parse_count_or_default_one(&count);
     let capped = count.min(state.main_breeds.len());
 
-    let selected = with_fast_rng(|rng| {
-        state
-            .main_breeds
-            .sample(rng, capped)
-            .map(String::as_str)
-            .collect::<Vec<&str>>()
-    });
+    let selected = if capped == 0 {
+        Vec::new()
+    } else {
+        with_fast_rng(|rng| {
+            rng.choose_multiple(state.main_breeds.iter().map(String::as_str), capped)
+        })
+    };
 
     let mut message: BTreeMap<&str, &[String]> = BTreeMap::new();
 
@@ -449,10 +451,10 @@ async fn random_breed_images_endpoint(
                     .unwrap_or_default()
             } else {
                 with_fast_rng(|rng| {
-                    images
-                        .sample(rng, capped)
-                        .map(|&i| state.urls[i].as_str())
-                        .collect::<Vec<&str>>()
+                    rng.choose_multiple(images.iter().copied(), capped)
+                        .into_iter()
+                        .map(|i| state.urls[i].as_str())
+                        .collect()
                 })
             };
 
@@ -529,10 +531,7 @@ async fn random_sub_breeds_endpoint(
                     .unwrap_or_default()
             } else {
                 with_fast_rng(|rng| {
-                    sub_breeds
-                        .sample(rng, capped)
-                        .map(String::as_str)
-                        .collect::<Vec<&str>>()
+                    rng.choose_multiple(sub_breeds.iter().map(String::as_str), capped)
                 })
             };
 
@@ -638,10 +637,10 @@ async fn random_sub_breed_images_endpoint(
                     .unwrap_or_default()
             } else {
                 with_fast_rng(|rng| {
-                    images
-                        .sample(rng, capped)
-                        .map(|&i| state.urls[i].as_str())
-                        .collect::<Vec<&str>>()
+                    rng.choose_multiple(images.iter().copied(), capped)
+                        .into_iter()
+                        .map(|i| state.urls[i].as_str())
+                        .collect()
                 })
             };
 
@@ -1093,7 +1092,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::SeedableRng;
 
     /// Covers valid counts and inputs that must fall back to one.
     #[test]
@@ -1119,7 +1117,7 @@ mod tests {
             "a-3".to_string(),
             "b-1".to_string(),
         ];
-        let mut rng = SmallRng::seed_from_u64(42);
+        let mut rng = fastrand::Rng::with_seed(42);
 
         let selected = sample_breed_images(&mut rng, &breeds, &urls, 10);
 
@@ -1135,7 +1133,7 @@ mod tests {
     fn single_pick_is_uniform_over_breeds_not_images() {
         let urls: Vec<String> = (0..101).map(|i| i.to_string()).collect();
         let breeds = vec![(0..100).collect(), vec![100]];
-        let mut rng = SmallRng::seed_from_u64(42);
+        let mut rng = fastrand::Rng::with_seed(42);
 
         let hits = (0..10_000)
             .filter(|_| sample_breed_images(&mut rng, &breeds, &urls, 1)[0] == "100")
