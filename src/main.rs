@@ -52,12 +52,19 @@ fn choose_multiple_shuffled<I: IntoIterator>(source: I, amount: usize) -> Vec<I:
     selected
 }
 
-/// Parses the NUL-delimited manifest, keeping only JPG files inside nonempty breed folders.
-fn parse_manifest(bytes: &[u8]) -> Vec<ManifestImage> {
-    bytes
+/// Parses the NUL-delimited manifest and counts files that are not JPGs.
+fn parse_manifest(bytes: &[u8]) -> (Vec<ManifestImage>, usize) {
+    let mut non_jpg_files = 0;
+    let images = bytes
         .split(|b| *b == 0)
-        .filter_map(parse_manifest_entry)
-        .collect()
+        .filter_map(|entry| {
+            if !entry.is_empty() && !entry.ends_with(b"/") && !entry.ends_with(b".jpg") {
+                non_jpg_files += 1;
+            }
+            parse_manifest_entry(entry)
+        })
+        .collect();
+    (images, non_jpg_files)
 }
 
 /// Parses an image entry's URL and breed names, filtering directory and non-JPG entries.
@@ -927,7 +934,7 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
-    let manifest_images = parse_manifest(MANIFEST_BYTES);
+    let (manifest_images, non_jpg_files) = parse_manifest(MANIFEST_BYTES);
     let breeds = build_breed_map(&manifest_images);
     let breeds_lookup: FastMap<String, Vec<String>> =
         breeds.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -950,6 +957,7 @@ async fn run_server() {
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
     let sub_breed_images = build_sub_breed_image_map(&manifest_images);
     let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
+    println!("Skipped {non_jpg_files} manifest files that aren't .jpg");
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {} breeds", breeds.len());
 
@@ -1175,8 +1183,9 @@ mod tests {
             dog-api-images/beagle/solo.jpg\0\
             dog-api-images/beagle-english/sub.jpg\0";
 
-        let images = parse_manifest(manifest);
+        let (images, non_jpg_files) = parse_manifest(manifest);
 
+        assert_eq!(non_jpg_files, 1);
         assert_eq!(
             images,
             vec![
