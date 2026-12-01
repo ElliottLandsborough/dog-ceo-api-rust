@@ -174,7 +174,7 @@ deploy-to-r2: require-r2-config build-r2-uploader
 		--exclude "*" \
 		--include "*.jpg" \
 		--content-type "image/jpeg" \
-		--cache-control "public, max-age=2592000, immutable" \
+		--cache-control "public, max-age=3600" \
 		--only-show-errors
 
 save-runtime-image: build-runtime-image
