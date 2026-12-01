@@ -313,10 +313,10 @@ async fn random_all_breeds(State(state): State<Arc<AppState>>) -> Response {
 
     let mut message: BTreeMap<&str, &[String]> = BTreeMap::new();
 
-    if let Some(breed) = selected {
-        if let Some(sub_breeds) = state.breeds_lookup.get(breed) {
-            message.insert(breed, sub_breeds.as_slice());
-        }
+    if let Some(breed) = selected
+        && let Some(sub_breeds) = state.breeds_lookup.get(breed)
+    {
+        message.insert(breed, sub_breeds.as_slice());
     }
 
     Json(BreedMapRefResponse {
