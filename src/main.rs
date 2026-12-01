@@ -102,7 +102,7 @@ struct AppState {
     list_main_breeds_json: Bytes,
 }
 
-/// Resolves a breed name to its image IDs in the shared breed-image storage.
+/// Resolves a breed name to its nonempty image-ID list in shared storage.
 fn get_breed_images<'a>(state: &'a AppState, breed: &str) -> Option<&'a [UrlId]> {
     state
         .breed_index
@@ -394,7 +394,7 @@ async fn breed_images_endpoint(
     };
 
     match get_breed_images(&state, breed.as_ref()) {
-        Some(images) if !images.is_empty() => Ok(Json(RandomImageRefsResponse {
+        Some(images) => Ok(Json(RandomImageRefsResponse {
             message: images.iter().map(|&i| state.urls[i].as_str()).collect(),
             status: "success",
         })
@@ -413,9 +413,9 @@ async fn random_breed_image_endpoint(
     };
 
     match get_breed_images(&state, breed.as_ref()) {
-        Some(images) if !images.is_empty() => {
-            let selected = pick_random_ref(images).map(|&i| state.urls[i].as_str());
-            let image = selected.unwrap_or_default();
+        Some(images) => {
+            let image_id = images[fastrand::usize(..images.len())];
+            let image = state.urls[image_id].as_str();
 
             Ok(Json(RandomImageRefResponse {
                 message: image,
@@ -438,12 +438,11 @@ async fn random_breed_images_endpoint(
     let count = parse_count_or_default_one(&count);
 
     match get_breed_images(&state, breed.as_ref()) {
-        Some(images) if !images.is_empty() => {
+        Some(images) => {
             let capped = count.min(MAX_RANDOM_IMAGES_PER_REQUEST).min(images.len());
             let selected = if capped == 1 {
-                pick_random_ref(images)
-                    .map(|&i| vec![state.urls[i].as_str()])
-                    .unwrap_or_default()
+                let image_id = images[fastrand::usize(..images.len())];
+                vec![state.urls[image_id].as_str()]
             } else {
                 choose_multiple_shuffled(images.iter().copied(), capped)
                     .into_iter()
