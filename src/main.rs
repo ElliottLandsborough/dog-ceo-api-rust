@@ -16,7 +16,6 @@ use axum::{
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use breed_folder::{MAX_BREED_SEGMENT_LEN, parse_breed_folder};
@@ -32,8 +31,8 @@ const MAX_RANDOM_IMAGES_PER_REQUEST: usize = 1_000;
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestImage {
     url: String,
-    breed: String,
-    sub_breed: Option<String>,
+    breed: &'static str,
+    sub_breed: Option<&'static str>,
 }
 
 /// Returns a reference to a uniformly selected item, or `None` for an empty slice.
@@ -53,7 +52,7 @@ fn choose_multiple_shuffled<I: IntoIterator>(source: I, amount: usize) -> Vec<I:
 }
 
 /// Parses the NUL-delimited manifest and counts files that are not JPGs.
-fn parse_manifest(bytes: &[u8]) -> (Vec<ManifestImage>, usize) {
+fn parse_manifest(bytes: &'static [u8]) -> (Vec<ManifestImage>, usize) {
     let mut non_jpg_files = 0;
     let images = bytes
         .split(|b| *b == 0)
@@ -68,9 +67,9 @@ fn parse_manifest(bytes: &[u8]) -> (Vec<ManifestImage>, usize) {
 }
 
 /// Parses an image entry's URL and breed names, filtering directory and non-JPG entries.
-fn parse_manifest_entry(entry: &[u8]) -> Option<ManifestImage> {
-    let path = bytes_to_path(entry);
-    let path_str = path.to_string_lossy();
+fn parse_manifest_entry(entry: &'static [u8]) -> Option<ManifestImage> {
+    let path_str = std::str::from_utf8(entry)
+        .unwrap_or_else(|error| panic!("manifest path is not valid UTF-8: {error}"));
     let trimmed = path_str
         .strip_prefix("dog-api-images/")
         .unwrap_or(&path_str);
@@ -86,9 +85,9 @@ fn parse_manifest_entry(entry: &[u8]) -> Option<ManifestImage> {
     });
 
     Some(ManifestImage {
-        url: to_public_url(&path_str),
-        breed: breed.to_string(),
-        sub_breed: sub_breed.map(str::to_string),
+        url: to_public_url(path_str),
+        breed,
+        sub_breed,
     })
 }
 
@@ -799,12 +798,12 @@ fn build_breed_map(images: &[ManifestImage]) -> BTreeMap<String, Vec<String>> {
     let mut temp: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for image in images {
-        if let Some(sub_breed) = &image.sub_breed {
-            temp.entry(image.breed.clone())
+        if let Some(sub_breed) = image.sub_breed {
+            temp.entry(image.breed.to_owned())
                 .or_default()
-                .insert(sub_breed.clone());
+                .insert(sub_breed.to_owned());
         } else {
-            temp.entry(image.breed.clone()).or_default();
+            temp.entry(image.breed.to_owned()).or_default();
         }
     }
 
@@ -818,7 +817,7 @@ fn build_breed_image_map(images: &[ManifestImage]) -> FastMap<String, Vec<UrlId>
     let mut out: FastMap<String, Vec<UrlId>> = FastMap::new();
 
     for (i, image) in images.iter().enumerate() {
-        out.entry(image.breed.clone()).or_default().push(i);
+        out.entry(image.breed.to_owned()).or_default().push(i);
     }
 
     out
@@ -852,30 +851,16 @@ fn build_sub_breed_image_map(
     let mut out: FastMap<String, FastMap<String, Vec<UrlId>>> = FastMap::new();
 
     for (i, image) in images.iter().enumerate() {
-        if let Some(sub_breed) = &image.sub_breed {
-            out.entry(image.breed.clone())
+        if let Some(sub_breed) = image.sub_breed {
+            out.entry(image.breed.to_owned())
                 .or_default()
-                .entry(sub_breed.clone())
+                .entry(sub_breed.to_owned())
                 .or_default()
                 .push(i);
         }
     }
 
     out
-}
-
-/// Preserves the original Unix path bytes when constructing a path from the manifest.
-#[cfg(unix)]
-fn bytes_to_path(bytes: &[u8]) -> PathBuf {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(OsStr::from_bytes(bytes))
-}
-
-/// Converts a manifest path to a platform path, replacing invalid UTF-8 lossily.
-#[cfg(not(unix))]
-fn bytes_to_path(bytes: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
@@ -1127,13 +1112,13 @@ mod tests {
             vec![
                 ManifestImage {
                     url: "https://images.dog.ceo/breeds/beagle/solo.jpg".to_string(),
-                    breed: "beagle".to_string(),
+                    breed: "beagle",
                     sub_breed: None,
                 },
                 ManifestImage {
                     url: "https://images.dog.ceo/breeds/beagle-english/sub.jpg".to_string(),
-                    breed: "beagle".to_string(),
-                    sub_breed: Some("english".to_string()),
+                    breed: "beagle",
+                    sub_breed: Some("english"),
                 },
             ]
         );

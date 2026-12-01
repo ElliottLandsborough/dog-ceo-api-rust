@@ -3,7 +3,7 @@ use std::fs;
 #[path = "src/breed_folder.rs"]
 mod breed_folder;
 
-/// Fails the Cargo build if manifest entries are not JPGs with valid breed folders.
+/// Fails the Cargo build if manifest entries are not UTF-8 JPGs with valid breed folders.
 fn main() {
     println!("cargo:rerun-if-changed=manifest.nul");
 
@@ -14,6 +14,13 @@ fn main() {
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
     {
+        std::str::from_utf8(entry).unwrap_or_else(|error| {
+            panic!(
+                "manifest path is not valid UTF-8 ({error}): {}",
+                String::from_utf8_lossy(entry)
+            )
+        });
+
         if !entry.ends_with(b".jpg") {
             panic!(
                 "manifest.nul entry is not a .jpg file: {}",
