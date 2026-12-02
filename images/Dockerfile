@@ -48,5 +48,6 @@ RUN non_jpg_files=$(find . -type f ! -name "*.jpg") && \
       echo "SUCCESS: Only JPG files found"; \
     fi
 
+# Minimal/empty image. No files, shell, or OS layer,
 FROM scratch AS prepared-images
 COPY --from=prep-builder /app/ /app/
