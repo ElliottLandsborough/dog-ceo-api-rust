@@ -48,7 +48,7 @@ make breed-check BREED_CHECK_ARGS="--models clip"         # just one model
 How to run and keep the machine from going to sleep:
 
 ```sh
-caffeinate -is make breed-check
+HF_TOKEN=hf_abcde... caffeinate -is make breed-check
 ```
 
 The scripts find `tempimages/` from their own location, so running them
