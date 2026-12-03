@@ -423,7 +423,7 @@ fn trim_breed_value(value: Vec<u8>) -> Vec<u8> {
 fn collect_sub_breeds<'a>(
     breeds_lookup: &'a FastMap<String, Vec<String>>,
     breeds: &[Vec<u8>],
-) -> Result<BTreeMap<String, &'a [String]>, (StatusCode, Json<MultiBreedErrorResponse>)> {
+) -> Result<BTreeMap<String, &'a [String]>, MultiBreedError> {
     let mut message = BTreeMap::new();
 
     for breed in breeds {
@@ -451,12 +451,15 @@ fn collect_sub_breeds<'a>(
     Ok(message)
 }
 
+/// A multi-breed query error: its HTTP status and JSON body.
+type MultiBreedError = (StatusCode, Json<MultiBreedErrorResponse>);
+
 /// Creates the JSON error response for a multi-breed query.
 fn multi_breed_error(
     status: StatusCode,
     message: String,
     invalid_breed: Option<String>,
-) -> (StatusCode, Json<MultiBreedErrorResponse>) {
+) -> MultiBreedError {
     (
         status,
         Json(MultiBreedErrorResponse {
@@ -638,10 +641,9 @@ async fn cache_control_middleware(req: Request, next: Next) -> Response {
         "no-store"
     };
 
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        cache_value.parse().expect("valid cache-control header"),
-    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_value));
     response
         .headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -1436,7 +1438,10 @@ mod tests {
         let (addr, _stop, _server) = start_test_server(Duration::from_millis(200)).await;
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         // Start a request but never finish its headers.
-        stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
 
         let started = std::time::Instant::now();
         read_until_closed(&mut stream, Duration::from_secs(5)).await;
@@ -1451,7 +1456,10 @@ mod tests {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 
         for _ in 0..2 {
-            stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
             let mut buf = [0u8; 1024];
             let n = stream.read(&mut buf).await.unwrap();
             let response = String::from_utf8_lossy(&buf[..n]);
@@ -1460,7 +1468,11 @@ mod tests {
         }
 
         // Left idle, the keep-alive connection is closed after the header timeout.
-        assert!(read_until_closed(&mut stream, Duration::from_secs(5)).await.is_empty());
+        assert!(
+            read_until_closed(&mut stream, Duration::from_secs(5))
+                .await
+                .is_empty()
+        );
 
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)

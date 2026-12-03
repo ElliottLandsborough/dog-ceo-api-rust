@@ -36,9 +36,9 @@ BREED_CHECK_PYTHON ?= python3.12
 BREED_CHECK_ARGS ?=
 
 .PHONY: help check test headers build build-release run run-prod parity parity-start clean \
-	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader upload-r2 require-r2-config save-static-image save-runtime save-image \
-	send-image run-remote run-remote-static run-remote-images deploy-to-production delete-local-tars remote-logs remote-logs-static remote-logs-images \
-	deploy-to-host compare-subbreed-outputs breed-check-setup breed-check
+	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader deploy-to-r2 require-r2-config save-static-image save-runtime-image \
+	send-image run-remote run-remote-static stop-remote-static run-remote-images deploy-to-production delete-local-tars remote-logs remote-logs-static remote-logs-images \
+	compare-subbreed-outputs breed-check-setup breed-check
 
 help:
 	@echo "Available targets:"

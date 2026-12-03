@@ -24,8 +24,9 @@ FROM rust:trixie AS rust-builder
 ENV DEBIAN_FRONTEND=noninteractive
 
 # musl-tools provides musl-gcc, which mimalloc's C code needs for the musl target.
+# (CA certificates, which cargo needs to download crates, come with rust:trixie.)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates musl-tools && \
+    apt-get install -y --no-install-recommends musl-tools && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
