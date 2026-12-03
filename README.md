@@ -122,7 +122,7 @@ make remote-logs
 
 ## Breed Classifier
 
-`make breed-check` runs two image models over `tempimages/` and builds a report
+`make breed-check` runs three image models over `tempimages/` and builds a report
 of images that may be in the wrong breed folder or may not show a dog. See
 [CLASSIFY.md](CLASSIFY.md) for setup, review and applying the fixes.
 

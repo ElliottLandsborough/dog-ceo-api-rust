@@ -4,13 +4,17 @@ Flags images that may be in the wrong breed folder, or may not show a dog at
 all, so you can review them by hand.
 
 It checks the images in `tempimages/` (the clone made by `make fetch-images`)
-with two models, one after the other, via open_clip:
+with three models, one after the other, via open_clip:
 
-- **SigLIP**: Google's `ViT-SO400M-14-SigLIP-384` (`webli` weights). The more accurate one.
-- **CLIP**: `ViT-L-14` (`datacomp_xl_s13b_b90k` weights). About 3x faster, and makes different mistakes.
+- **SigLIP**: Google's `ViT-SO400M-14-SigLIP-384` (`webli` weights), trained on Google's WebLI data.
+- **CLIP**: `ViT-L-14` (`datacomp_xl_s13b_b90k` weights), trained on DataComp (filtered Common Crawl). The fastest.
+- **PE**: Meta's Perception Encoder `PE-Core-L-14-336` (`meta` weights), trained on Meta's own curated web data.
+  The most accurate of the three in a test on five breeds (own folder ranked first for 93% of images, against 90–91%).
 
-An image either model flags goes in the report. One that both flag is the most
-likely to really be wrong. Each image is compared against every breed's name,
+None was trained on Stanford Dogs or its breed labels, and each learned from
+different web data, so they tend to make different mistakes. An image any
+model flags goes in the report. One that all three flag is the most likely
+to really be wrong. Each image is compared against every breed's name,
 so new breed folders are picked up automatically. Everything runs locally:
 nothing is sent to any online service.
 
@@ -35,12 +39,12 @@ And then set up the venv:
 make breed-check-setup   # Python 3.12 venv in tools/breed-check/.venv (torch has no wheels for very new Pythons yet)
 ```
 
-The first run downloads the model weights (about 3.5 GB + 1.7 GB, cached by Hugging Face).
+The first run downloads the model weights (about 3.5 GB + 1.7 GB + 2.5 GB, cached by Hugging Face).
 
 ## 1. Check the images
 
 ```sh
-make breed-check                                          # every folder, both models (~2.5 hours on an M-series Mac)
+make breed-check                                          # every folder, all three models (~3.5 hours on an M-series Mac from scratch)
 make breed-check BREED_CHECK_ARGS="--breeds pug beagle"   # just some folders
 make breed-check BREED_CHECK_ARGS="--models clip"         # just one model
 ```
@@ -58,10 +62,10 @@ Pass `--images DIR` to check another folder of breed folders.
 
 This writes to `tools/breed-check/output/`:
 
-- `results-siglip.csv` and `results-clip.csv`: every image with that model's top 5 guesses
+- `results-siglip.csv`, `results-clip.csv` and `results-pe.csv`: every image with that model's top 5 guesses
 - `report.html`: only the images at least one model flagged
 
-All three are overwritten on each run, so rename them first if you want to keep them.
+All of them are overwritten on each run, so rename them first if you want to keep them.
 
 Image embeddings are cached in `tools/breed-check/output/`, one file per model,
 and matched by file contents. A rerun only processes new or changed images,
@@ -78,15 +82,15 @@ Pass them with `BREED_CHECK_ARGS`, e.g. `make breed-check BREED_CHECK_ARGS="--to
 
 ## 2. Review
 
-Open `tools/breed-check/output/report.html` in a browser. Images both models
-flagged come first, then those only one model flagged; within each, the most
-confident disagreement is at the top. **Flagged by** narrows the list to
-images both models agree on, or to one model's flags only.
+Open `tools/breed-check/output/report.html` in a browser. Images all models
+flagged come first, then those two flagged, then those only one flagged; within
+each, the most confident disagreement is at the top. **Flagged by** narrows the
+list to images all models agree on, or to one model's flags only.
 
 For each image you see:
 
 - a line per model: flagged or "looks right", and the probability and rank it gave the current folder
-- one table of every breed either model guessed, with a column per model. The
+- one table of every breed any model guessed, with a column per model. The
   bold cell is that model's top guess, and `–` means the breed was not in that model's top 5.
 - reference photos from the current folder and from the suggested breed
 
@@ -111,10 +115,11 @@ To keep them, make the same changes upstream in dog-api-images.
 
 ## Tuning
 
-- `--models siglip` or `--models clip` runs one model (CLIP alone takes ~30 min for everything).
+- `--models` picks which models run, e.g. `--models pe` or `--models siglip pe`. On an
+  M-series Mac a full run from scratch takes about 2 hours for SigLIP, 1 hour for PE and 30 min for CLIP.
   The models and their weights are listed in `MODELS` at the top of
   [tools/breed-check/check_breeds.py](tools/breed-check/check_breeds.py).
-  `--top-k`, `--min-conf` and `--non-dog-conf` apply to both models. SigLIP's
+  `--top-k`, `--min-conf` and `--non-dog-conf` apply to every model. SigLIP's
   probabilities are sharper, so the same `--min-conf` flags fewer images with CLIP.
 - [tools/breed-check/breeds.py](tools/breed-check/breeds.py) maps folder names
   to the breed names the model sees (e.g. `spaniel-japanese` → "Japanese Chin").

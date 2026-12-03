@@ -57,7 +57,7 @@ help:
 	@echo "  make refresh-images      - update existing $(TEMPIMAGES_DIR) with latest upstream"
 	@echo "  make cleanup-images      - remove local $(TEMPIMAGES_DIR) clone"
 	@echo "  make breed-check-setup   - one-time: create the breed classifier's Python venv"
-	@echo "  make breed-check         - classify $(TEMPIMAGES_DIR) with both models (BREED_CHECK_ARGS=... to pass options)"
+	@echo "  make breed-check         - classify $(TEMPIMAGES_DIR) with all three models (BREED_CHECK_ARGS=... to pass options)"
 	@echo "  make build-prepared-images - build processed-image artifact container from images/Dockerfile"
 	@echo "  make push-prepared-images  - push processed-image artifact container to registry"
 	@echo "  make refresh-manifest      - update local manifest.nul from the prepared image set"

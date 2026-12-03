@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Check every dog image against its breed folder with two zero-shot models.
+"""Check every dog image against its breed folder with three zero-shot models.
 
 Reads the breed folders in <repo>/tempimages (see `make fetch-images`) and runs
-each model over them in turn: SigLIP so400m, then CLIP ViT-L/14. Writes to the
+each model over them in turn: SigLIP so400m, CLIP ViT-L/14, then PE-Core-L. Writes to the
 output folder:
   results-<model>.csv   one row per image per model: folder, top guesses, flag
-  report.html           every image either model flagged, with both models'
+  report.html           every image any model flagged, with every model's
                         guesses side by side, to review one at a time and
                         export decisions.json for apply_decisions.py
 
@@ -50,6 +50,9 @@ OTHER_TEMPLATES = ["a photo of {}.", "a close-up photo of {}."]
 MODELS = {
     "siglip": {"label": "SigLIP", "model": "ViT-SO400M-14-SigLIP-384", "pretrained": "webli"},
     "clip": {"label": "CLIP", "model": "ViT-L-14", "pretrained": "datacomp_xl_s13b_b90k"},
+    # Meta's Perception Encoder: trained on Meta's own curated web data, so its mistakes
+    # are more independent of the other two than another WebLI or CommonPool model's.
+    "pe": {"label": "PE", "model": "PE-Core-L-14-336", "pretrained": "meta"},
 }
 
 
