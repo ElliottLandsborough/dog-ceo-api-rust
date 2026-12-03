@@ -45,13 +45,20 @@ BREED_TEMPLATES = [
 ]
 OTHER_TEMPLATES = ["a photo of {}.", "a close-up photo of {}."]
 
-# Run in this order. SigLIP so400m is the most accurate zero-shot model open_clip
-# ships that runs on a laptop; CLIP ViT-L/14 is ~3x faster and makes different mistakes.
+# Zero-shot image-text models, run in this order. Each was trained on a different
+# company's web data and none on Stanford Dogs, so they tend to make different
+# mistakes: an image every model flags is the most likely to really be wrong.
+# Times are for a full run from scratch on an M-series Mac; reruns use the cache.
 MODELS = {
+    # Google's SigLIP so400m at 384px, trained on Google's WebLI data. ~2 hours.
+    # Its sigmoid-trained probabilities come out sharper than the other two's.
     "siglip": {"label": "SigLIP", "model": "ViT-SO400M-14-SigLIP-384", "pretrained": "webli"},
+    # OpenAI's CLIP ViT-L/14 architecture, trained by LAION on DataComp-XL
+    # (filtered Common Crawl). The fastest, ~30 min; a little less accurate.
     "clip": {"label": "CLIP", "model": "ViT-L-14", "pretrained": "datacomp_xl_s13b_b90k"},
-    # Meta's Perception Encoder: trained on Meta's own curated web data, so its mistakes
-    # are more independent of the other two than another WebLI or CommonPool model's.
+    # Meta's Perception Encoder, trained on Meta's own curated web data. ~1 hour.
+    # The most accurate of the three in a five-breed test (own folder ranked
+    # first for 93% of images, against 90-91% for the other two).
     "pe": {"label": "PE", "model": "PE-Core-L-14-336", "pretrained": "meta"},
 }
 
