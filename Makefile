@@ -31,11 +31,14 @@ REMOTE_TMPFS ?= /tmp:rw,noexec,nosuid,nodev,size=64m
 REMOTE_EXTRA_RUN_ARGS ?=
 TEMPIMAGES_DIR ?= tempimages
 IMAGES_REPO ?= https://github.com/jigsawpieces/dog-api-images.git
+BREED_CHECK_DIR ?= tools/breed-check
+BREED_CHECK_PYTHON ?= python3.12
+BREED_CHECK_ARGS ?=
 
 .PHONY: help check test headers build build-release run run-prod parity parity-start clean \
 	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader upload-r2 require-r2-config save-static-image save-runtime save-image \
 	send-image run-remote run-remote-static run-remote-images deploy-to-production delete-local-tars remote-logs remote-logs-static remote-logs-images \
-	deploy-to-host compare-subbreed-outputs
+	deploy-to-host compare-subbreed-outputs breed-check-setup breed-check
 
 help:
 	@echo "Available targets:"
@@ -53,6 +56,8 @@ help:
 	@echo "  make fetch-images        - one-time clone of dog-api-images into $(TEMPIMAGES_DIR)"
 	@echo "  make refresh-images      - update existing $(TEMPIMAGES_DIR) with latest upstream"
 	@echo "  make cleanup-images      - remove local $(TEMPIMAGES_DIR) clone"
+	@echo "  make breed-check-setup   - one-time: create the breed classifier's Python venv"
+	@echo "  make breed-check         - classify $(TEMPIMAGES_DIR) with both models (BREED_CHECK_ARGS=... to pass options)"
 	@echo "  make build-prepared-images - build processed-image artifact container from images/Dockerfile"
 	@echo "  make push-prepared-images  - push processed-image artifact container to registry"
 	@echo "  make refresh-manifest      - update local manifest.nul from the prepared image set"
@@ -136,6 +141,14 @@ require-images:
 
 cleanup-images:
 	rm -rf $(TEMPIMAGES_DIR)
+
+breed-check-setup:
+	$(BREED_CHECK_PYTHON) -m venv $(BREED_CHECK_DIR)/.venv
+	$(BREED_CHECK_DIR)/.venv/bin/pip install -r $(BREED_CHECK_DIR)/requirements.txt
+
+breed-check: require-images
+	@test -x $(BREED_CHECK_DIR)/.venv/bin/python || { echo "missing venv; run 'make breed-check-setup' first"; exit 1; }
+	$(BREED_CHECK_DIR)/.venv/bin/python $(BREED_CHECK_DIR)/check_breeds.py --images $(TEMPIMAGES_DIR) $(BREED_CHECK_ARGS)
 
 build-prepared-images: require-images
 	docker build --platform $(LOCAL_PLATFORM) -f images/Dockerfile -t $(PREPARED_IMAGES_IMAGE) .

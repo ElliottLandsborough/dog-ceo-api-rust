@@ -5,7 +5,8 @@
 <title>__TITLE__</title>
 <style>
   :root { --bg:#f6f6f4; --card:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e2e2dd;
-          --keep:#2f7d4f; --move:#2d5fa8; --del:#b23a32; --bar:#d7dfeb; }
+          --keep:#2f7d4f; --move:#2d5fa8; --del:#b23a32; --bar:#d7dfeb;
+          --m0:#2d5fa8; --m1:#c46a12; --m2:#7a3fa0; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.4 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--ink); }
   header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:10px 16px;
@@ -15,7 +16,7 @@
   header .spacer { flex:1; }
   button, select { font:inherit; padding:5px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
   button:hover { border-color:#bbb; }
-  main { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:16px; padding:16px; max-width:1400px; margin:0 auto; }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 420px; gap:16px; padding:16px; max-width:1400px; margin:0 auto; }
   .viewer { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px;
             display:flex; flex-direction:column; align-items:center; min-height:70vh; }
   .viewer img { max-width:100%; max-height:68vh; object-fit:contain; border-radius:6px; }
@@ -24,14 +25,25 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
   .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }
   .path { font-family:ui-monospace, monospace; font-size:12px; word-break:break-all; }
-  .reason { display:inline-block; padding:2px 8px; border-radius:99px; background:#fbe9d0; font-size:12px; margin-top:6px; }
-  .guess { display:grid; grid-template-columns:1fr 48px auto; gap:8px; align-items:center; padding:3px 0; }
-  .guess .name { position:relative; padding:3px 6px; border-radius:4px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .guess .name span { position:relative; }
-  .guess .name i { position:absolute; inset:0 auto 0 0; background:var(--bar); }
-  .guess.current .name { font-weight:600; }
-  .guess .pct { text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
-  .guess button { padding:2px 8px; font-size:12px; }
+  .reason { display:inline-block; padding:2px 8px; border-radius:99px; background:#fbe9d0; font-size:12px; margin:6px 4px 0 0; }
+  .agree { display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; margin:6px 0 0 4px; color:#fff; }
+  .verdicts { display:grid; gap:4px; margin-bottom:10px; }
+  .verdict { display:grid; grid-template-columns:70px 1fr; gap:8px; align-items:baseline; font-size:13px; }
+  .verdict .who { font-weight:600; }
+  .verdict .ok { color:var(--keep); }
+  .verdict .bad { color:var(--del); font-weight:600; }
+  .guesses { display:grid; gap:2px 6px; align-items:center; }
+  .guesses .hd { font-size:11px; font-weight:600; text-align:right; padding-bottom:2px; }
+  .guesses .bname { padding:3px 0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .guesses .bname.current { font-weight:600; }
+  .guesses .bname.current::after { content:" (folder)"; font-weight:400; color:var(--muted); font-size:12px; }
+  .guesses .cell { position:relative; height:22px; border-radius:4px; background:#f1f1ee; overflow:hidden; }
+  .guesses .cell i { position:absolute; inset:0 auto 0 0; opacity:.28; }
+  .guesses .cell span { position:relative; display:block; text-align:right; padding:2px 5px; font-size:12px;
+                        font-variant-numeric:tabular-nums; }
+  .guesses .cell.none span { color:#bbb; }
+  .guesses .cell.top span { font-weight:700; }
+  .guesses button { padding:2px 8px; font-size:12px; }
   .actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   .actions select { grid-column:1 / -1; width:100%; }
   .btn-keep { color:#fff; background:var(--keep); border-color:var(--keep); }
@@ -58,6 +70,7 @@
     <option value="move">Moved</option>
     <option value="delete">Deleted</option>
   </select></label>
+  <label>Flagged by <select id="by"><option value="">Any model</option></select></label>
   <label>Reason <select id="reason"><option value="">Any</option></select></label>
   <span class="meta" id="tally"></span>
   <button id="import">Import…</button>
@@ -75,21 +88,52 @@ let view = [], pos = 0;
 const $ = (s) => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => {
   const n = Object.assign(document.createElement(tag), props);
-  kids.flat().forEach((k) => n.append(k));
+  kids.flat(Infinity).forEach((k) => n.append(k));
   return n;
 };
 const name = (key) => DATA.breeds[key] || (DATA.nonDog[key] ? "(" + DATA.nonDog[key] + ")" : key);
 const src = (path) => DATA.imageRoot + path.split("/").map(encodeURIComponent).join("/");
 const save = () => localStorage.setItem(STORE, JSON.stringify(decisions));
 
-$("#meta").textContent = `${DATA.items.length} flagged of ${DATA.checked} · ${DATA.model} · ${DATA.generated} · ` +
+const MODELS = DATA.models;
+const color = (i) => `var(--m${i % 3})`;
+const label = (key) => (MODELS.find((m) => m.key === key) || { label: key }).label;
+
+$("#meta").textContent = `${DATA.items.length} flagged of ${DATA.checked} · ${DATA.generated} · ` +
   `top-k ${DATA.settings.top_k}, min-conf ${DATA.settings.min_conf}`;
-[...new Set(DATA.items.map((i) => i.reason))].forEach((r) => $("#reason").append(el("option", { value: r, textContent: r })));
+$("#meta").title = MODELS.map((m) => `${m.label}: ${m.name}`).join("\n");
+[...new Set(DATA.items.flatMap((i) => i.reasons))].sort()
+  .forEach((r) => $("#reason").append(el("option", { value: r, textContent: r })));
+if (MODELS.length > 1) $("#by").append(el("option", { value: "*all", textContent: "All models (agree)" }));
+MODELS.forEach((m) => $("#by").append(el("option", { value: m.key, textContent: `Only ${m.label}` })));
+
+// "both models agree" / "SigLIP only" style summary of who flagged an item.
+function agreement(it) {
+  if (!it.flaggedBy.length) return { text: "unreadable", bg: "var(--del)" };
+  if (it.flaggedBy.length === MODELS.length && MODELS.length > 1)
+    return { text: MODELS.length === 2 ? "Both models flagged" : "All models flagged", bg: "var(--del)" };
+  return { text: "Only " + it.flaggedBy.map(label).join(" + "), bg: color(MODELS.findIndex((m) => m.key === it.flaggedBy[0])) };
+}
+
+// Union of every model's top guesses, highest combined probability first.
+function guessTable(it) {
+  const rows = new Map();
+  MODELS.forEach((m, mi) => (it.results[m.key]?.top || []).forEach(([k, p], rank) => {
+    if (!rows.has(k)) rows.set(k, { key: k, probs: MODELS.map(() => null), tops: MODELS.map(() => false) });
+    rows.get(k).probs[mi] = p;
+    rows.get(k).tops[mi] = rank === 0;
+  }));
+  return [...rows.values()].sort((a, b) =>
+    b.probs.reduce((s, p) => s + (p || 0), 0) - a.probs.reduce((s, p) => s + (p || 0), 0));
+}
 
 function rebuild(keepPath) {
   const f = $("#filter").value, r = $("#reason").value;
   view = DATA.items.filter((it) => {
-    if (r && it.reason !== r) return false;
+    const by = $("#by").value;
+    if (r && !it.reasons.includes(r)) return false;
+    if (by === "*all" && it.flaggedBy.length !== MODELS.length) return false;
+    if (by && by !== "*all" && !(it.flaggedBy.length === 1 && it.flaggedBy[0] === by)) return false;
     const d = decisions[it.path];
     if (f === "all") return true;
     if (f === "undecided") return !d;
@@ -122,20 +166,43 @@ function render() {
   }
   const it = view[pos];
   const d = decisions[it.path];
-  const firstBreed = (it.top.find(([k]) => DATA.breeds[k] && k !== it.folder) || [])[0] || it.folder;
+  const table = guessTable(it);
+  const firstBreed = (table.find((row) => DATA.breeds[row.key] && row.key !== it.folder) || {}).key || it.folder;
   const moveTo = d && d.action === "move" ? d.to : firstBreed;
 
   const select = el("select", { id: "moveTo" },
     Object.keys(DATA.breeds).concat(DATA.breeds.mix ? [] : ["mix"]).sort().map((k) =>
       el("option", { value: k, textContent: `${k}  (${name(k)})`, selected: k === moveTo })));
 
-  const guessRows = it.top.map(([k, p]) => el("div", { className: "guess" + (k === it.folder ? " current" : "") },
-    el("div", { className: "name", title: k },
-      el("i", { style: `width:${Math.round(p * 100)}%` }), el("span", { textContent: name(k) })),
-    el("div", { className: "pct", textContent: (p * 100).toFixed(1) + "%" }),
-    DATA.breeds[k] && k !== it.folder
-      ? el("button", { textContent: "Move here", onclick: () => decide("move", k) })
-      : el("span")));
+  // One line per model: flagged or not, and how it rated the current folder.
+  const verdicts = el("div", { className: "verdicts" }, MODELS.map((m, mi) => {
+    const r = it.results[m.key];
+    const folderText = r && r.folder_prob != null
+      ? `folder ${(r.folder_prob * 100).toFixed(1)}%, rank ${r.folder_rank}` : "";
+    const nonDog = r && r.non_dog >= 0.05 ? ` · not-dog ${(r.non_dog * 100).toFixed(0)}%` : "";
+    return el("div", { className: "verdict" },
+      el("span", { className: "who", style: `color:${color(mi)}`, textContent: m.label }),
+      el("span", {},
+        r && r.reason ? el("span", { className: "bad", textContent: r.reason })
+                      : el("span", { className: "ok", textContent: r ? "✓ looks right" : "no result" }),
+        el("span", { className: "muted", textContent: (folderText ? " · " + folderText : "") + nonDog })));
+  }));
+
+  const cols = `minmax(0,1fr) ${MODELS.map(() => "64px").join(" ")} auto`;
+  const guessGrid = el("div", { className: "guesses", style: `grid-template-columns:${cols}` },
+    el("span"), MODELS.map((m, mi) => el("span", { className: "hd", style: `color:${color(mi)}`, textContent: m.label })),
+    el("span"),
+    table.map((row) => [
+      el("div", { className: "bname" + (row.key === it.folder ? " current" : ""), title: row.key, textContent: name(row.key) }),
+      row.probs.map((p, mi) => el("div", { className: "cell" + (p == null ? " none" : "") + (row.tops[mi] ? " top" : ""),
+          title: p == null ? `not in ${MODELS[mi].label}'s top 5` : `${MODELS[mi].label}: ${(p * 100).toFixed(2)}%` },
+        el("i", { style: `width:${Math.round((p || 0) * 100)}%;background:${color(mi)}` }),
+        el("span", { textContent: p == null ? "–" : (p * 100).toFixed(1) + "%" }))),
+      DATA.breeds[row.key] && row.key !== it.folder
+        ? el("button", { textContent: "Move here", onclick: () => decide("move", row.key) })
+        : el("span"),
+    ]));
+  const ag = agreement(it);
 
   const refBreed = select.value;
   app.append(
@@ -148,12 +215,12 @@ function render() {
     el("section", { className: "panel" },
       el("div", { className: "card" },
         el("div", { className: "path", textContent: it.path }),
-        el("div", {}, "Folder: ", el("b", { textContent: name(it.folder) }),
-          it.folder_prob != null ? el("span", { className: "muted",
-            textContent: ` · ${(it.folder_prob * 100).toFixed(1)}%, rank ${it.folder_rank}` }) : ""),
-        el("span", { className: "reason", textContent: it.reason })),
-      el("div", { className: "card" }, el("h2", { textContent: "Model's top guesses" }),
-        guessRows.length ? guessRows : el("div", { className: "muted", textContent: "No prediction (image could not be read)." })),
+        el("div", {}, "Folder: ", el("b", { textContent: name(it.folder) })),
+        it.reasons.map((r) => el("span", { className: "reason", textContent: r })),
+        el("span", { className: "agree", style: `background:${ag.bg}`, textContent: ag.text })),
+      el("div", { className: "card" }, el("h2", { textContent: "Models' verdicts and top guesses" }),
+        table.length ? [verdicts, guessGrid]
+                     : el("div", { className: "muted", textContent: "No prediction (image could not be read)." })),
       el("div", { className: "card" }, el("h2", { textContent: "Decision" }),
         el("div", { className: "actions" },
           el("button", { className: "btn-keep", innerHTML: "Keep <kbd>K</kbd>", onclick: () => decide("keep") }),
@@ -218,6 +285,7 @@ document.addEventListener("keydown", (e) => {
 
 $("#filter").onchange = () => { pos = 0; rebuild(); };
 $("#reason").onchange = () => { pos = 0; rebuild(); };
+$("#by").onchange = () => { pos = 0; rebuild(); };
 
 $("#export").onclick = () => {
   const out = {

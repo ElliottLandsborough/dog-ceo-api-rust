@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Check every dog image against its breed folder with a zero-shot CLIP model.
+"""Check every dog image against its breed folder with two zero-shot models.
 
-Writes to the output folder:
-  results.csv   one row per image: folder, best guesses, probabilities, flag
-  report.html   a page to review flagged images one at a time and export
-                decisions.json for apply_decisions.py
+Reads the breed folders in <repo>/tempimages (see `make fetch-images`) and runs
+each model over them in turn: SigLIP so400m, then CLIP ViT-L/14. Writes to the
+output folder:
+  results-<model>.csv   one row per image per model: folder, top guesses, flag
+  report.html           every image either model flagged, with both models'
+                        guesses side by side, to review one at a time and
+                        export decisions.json for apply_decisions.py
 
-Image embeddings are cached, so a rerun only processes new or changed images,
-and changing --top-k / --min-conf afterwards is near-instant.
+Image embeddings are cached per model and keyed by file contents, so a rerun
+(even after `make refresh-images` re-clones the images) only processes new or
+changed images, and changing --top-k / --min-conf afterwards is quick.
 """
 
 import argparse
 import csv
+import gc
+import hashlib
 import html
 import json
 import os
@@ -29,6 +35,8 @@ from torch.utils.data import DataLoader, Dataset
 from breeds import NON_DOG_LABELS, SKIP_BREED_CHECK, display_name, group_of
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+DEFAULT_IMAGES = REPO / "tempimages"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 BREED_TEMPLATES = [
     "a photo of a {}, a type of dog.",
@@ -37,33 +45,40 @@ BREED_TEMPLATES = [
 ]
 OTHER_TEMPLATES = ["a photo of {}.", "a close-up photo of {}."]
 
+# Run in this order. SigLIP so400m is the most accurate zero-shot model open_clip
+# ships that runs on a laptop; CLIP ViT-L/14 is ~3x faster and makes different mistakes.
+MODELS = {
+    "siglip": {"label": "SigLIP", "model": "ViT-SO400M-14-SigLIP-384", "pretrained": "webli"},
+    "clip": {"label": "CLIP", "model": "ViT-L-14", "pretrained": "datacomp_xl_s13b_b90k"},
+}
+
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--repo", type=Path, default=HERE.parent.parent, help="repo root holding the breed folders")
+    p.add_argument("--images", type=Path, default=DEFAULT_IMAGES,
+                   help="folder holding the breed folders (default: <repo>/tempimages)")
     p.add_argument("--out", type=Path, default=HERE / "output", help="where results and cache go")
     p.add_argument("--breeds", nargs="*", help="only check these folders (default: all)")
+    p.add_argument("--models", nargs="+", choices=list(MODELS), default=list(MODELS),
+                   help="models to run (default: all of them)")
     p.add_argument("--top-k", type=int, default=3,
                    help="flag an image when its folder's breed is not among the model's top K guesses")
     p.add_argument("--min-conf", type=float, default=0.25,
                    help="...and the model's top guess has at least this probability")
     p.add_argument("--non-dog-conf", type=float, default=0.5,
                    help="flag as 'not a dog?' when non-dog labels together reach this probability")
-    # SigLIP so400m: the most accurate zero-shot model open_clip ships that runs on a laptop.
-    # The previous, ~3x faster default was --model ViT-L-14 --pretrained datacomp_xl_s13b_b90k.
-    p.add_argument("--model", default="ViT-SO400M-14-SigLIP-384")
-    p.add_argument("--pretrained", default="webli")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--device", default=None, help="cuda, mps or cpu (default: best available)")
     return p.parse_args()
 
 
-def find_images(repo: Path, only):
-    folders = sorted(
-        d.name for d in repo.iterdir()
-        if d.is_dir() and not d.name.startswith(".") and d.name != "tools"
-    )
+def breed_dirs(root: Path):
+    return sorted(d.name for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
+
+
+def find_images(root: Path, only):
+    folders = breed_dirs(root)
     if only:
         missing = set(only) - set(folders)
         if missing:
@@ -71,27 +86,24 @@ def find_images(repo: Path, only):
         folders = [f for f in folders if f in only]
     images = []
     for f in folders:
-        for p in sorted((repo / f).iterdir()):
+        for p in sorted((root / f).iterdir()):
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
                 images.append(f"{f}/{p.name}")
     return images
 
 
-def all_breed_folders(repo: Path):
+def all_breed_folders(root: Path):
     """Every breed folder that has images: the label set is always the full list,
     even when --breeds narrows which images get checked."""
-    out = []
-    for d in sorted(repo.iterdir()):
-        if (d.is_dir() and not d.name.startswith(".") and d.name != "tools"
-                and d.name not in SKIP_BREED_CHECK
-                and any(p.suffix.lower() in IMAGE_EXTS for p in d.iterdir())):
-            out.append(d.name)
-    return out
+    return [
+        f for f in breed_dirs(root)
+        if f not in SKIP_BREED_CHECK and any(p.suffix.lower() in IMAGE_EXTS for p in (root / f).iterdir())
+    ]
 
 
 class ImageSet(Dataset):
-    def __init__(self, repo, paths, preprocess):
-        self.repo, self.paths, self.preprocess = repo, paths, preprocess
+    def __init__(self, root, paths, preprocess):
+        self.root, self.paths, self.preprocess = root, paths, preprocess
         # Placeholder for unreadable files, shaped like a real input (224px, 384px, ... per model).
         self.blank = preprocess(Image.new("RGB", (64, 64)))
 
@@ -100,15 +112,15 @@ class ImageSet(Dataset):
 
     def __getitem__(self, i):
         try:
-            with Image.open(self.repo / self.paths[i]) as im:
+            with Image.open(self.root / self.paths[i]) as im:
                 return self.preprocess(im.convert("RGB")), True
         except Exception:
             return torch.zeros_like(self.blank), False
 
 
-def stamp(repo, rel):
-    st = (repo / rel).stat()
-    return f"{st.st_size}:{int(st.st_mtime)}"
+def content_hash(path: Path):
+    """Cache key for an image. Contents, not mtime: a fresh clone gives every file a new mtime."""
+    return hashlib.blake2b(path.read_bytes(), digest_size=16).hexdigest()
 
 
 def load_cache(path):
@@ -128,6 +140,18 @@ def save_cache(path, cache):
     )
 
 
+def refresh_cache_keys(cache, hashes, sizes):
+    """Moves entries from the old "size:mtime" keys to content hashes, so embeddings made
+    before the switch are kept. An entry is kept only if the path and file size still match.
+    Returns True if anything changed."""
+    changed = False
+    for p, (stamp, emb) in list(cache.items()):
+        if p in hashes and ":" in stamp and stamp.split(":")[0] == str(sizes[p]):
+            cache[p] = (hashes[p], emb)
+            changed = True
+    return changed
+
+
 def pick_device(requested):
     if requested:
         return requested
@@ -138,9 +162,17 @@ def pick_device(requested):
     return "cpu"
 
 
+def free_device_memory(device):
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    elif device == "mps":
+        torch.mps.empty_cache()
+
+
 @torch.no_grad()
-def embed_images(model, preprocess, repo, paths, device, batch_size, workers):
-    loader = DataLoader(ImageSet(repo, paths, preprocess), batch_size=batch_size, num_workers=workers)
+def embed_images(model, preprocess, root, paths, device, batch_size, workers):
+    loader = DataLoader(ImageSet(root, paths, preprocess), batch_size=batch_size, num_workers=workers)
     out, broken, done, t0 = [], [], 0, time.time()
     for imgs, ok in loader:
         feats = model.encode_image(imgs.to(device, next(model.parameters()).dtype))
@@ -172,58 +204,58 @@ def embed_labels(model, tokenizer, labels, device):
     return keys, np.stack(rows)
 
 
-def main():
-    args = parse_args()
-    repo = args.repo.resolve()
-    args.out.mkdir(parents=True, exist_ok=True)
-    device = pick_device(args.device)
-
-    images = find_images(repo, args.breeds)
-    breed_folders = all_breed_folders(repo)
-    print(f"{len(images)} images to check, {len(breed_folders)} breed labels, device={device}")
-
-    print(f"Loading {args.model} ({args.pretrained}); the first run downloads the weights...")
-    model, _, preprocess = open_clip.create_model_and_transforms(args.model, pretrained=args.pretrained)
+def run_model(name, args, root, images, hashes, sizes, labels, device):
+    """Embeds the images with one model and returns ({path: result}, set of unreadable paths)."""
+    cfg = MODELS[name]
+    print(f"\n[{cfg['label']}] loading {cfg['model']} ({cfg['pretrained']}); the first run downloads the weights...")
+    model, _, preprocess = open_clip.create_model_and_transforms(cfg["model"], pretrained=cfg["pretrained"])
     model = model.to(device).eval()
     if device != "cpu":
         model = model.half()  # ~15% faster on Apple GPUs; embeddings match fp32 to 0.9999 cosine
-    tokenizer = open_clip.get_tokenizer(args.model)
+    tokenizer = open_clip.get_tokenizer(cfg["model"])
 
-    cache_path = args.out / f"embeddings-{args.model}-{args.pretrained}.npz"
+    cache_path = args.out / f"embeddings-{cfg['model']}-{cfg['pretrained']}.npz"
     cache = load_cache(cache_path)
-    stamps = {p: stamp(repo, p) for p in images}
-    todo = [p for p in images if p not in cache or cache[p][0] != stamps[p]]
-    print(f"{len(images) - len(todo)} cached, {len(todo)} to embed")
+    dirty = refresh_cache_keys(cache, hashes, sizes)
+    todo = [p for p in images if p not in cache or cache[p][0] != hashes[p]]
+    print(f"[{cfg['label']}] {len(images) - len(todo)} cached, {len(todo)} to embed")
     broken = []
     if todo:
-        emb, broken = embed_images(model, preprocess, repo, todo, device, args.batch_size, args.workers)
+        emb, broken = embed_images(model, preprocess, root, todo, device, args.batch_size, args.workers)
         for p, e in zip(todo, emb):
             if p not in broken:
-                cache[p] = (stamps[p], e)
+                cache[p] = (hashes[p], e)
+        dirty = True
+    if dirty:
         save_cache(cache_path, cache)
-    # Images that failed in an earlier run have no cache entry.
-    broken = sorted(set(broken) | {p for p in images if p not in cache})
+    # Images that failed in an earlier run have no up-to-date cache entry.
+    broken = set(broken) | {p for p in images if p not in cache or cache[p][0] != hashes[p]}
 
-    labels = [(f, display_name(f)) for f in breed_folders] + list(NON_DOG_LABELS.items())
     keys, text = embed_labels(model, tokenizer, labels, device)
-    key_index = {k: i for i, k in enumerate(keys)}
-    non_dog_idx = [key_index[k] for k in NON_DOG_LABELS]
     # SigLIP is trained with a per-label sigmoid (plus logit_bias), CLIP with a softmax.
     # A softmax over the scaled logits works for both: the bias is the same for every
     # label so it cancels, and the ranking is unchanged. SigLIP's probabilities come
     # out sharper, so --min-conf may want a different value than with CLIP.
     scale = model.logit_scale.exp().item()
+    del model
+    free_device_memory(device)
 
-    ok_paths = [p for p in images if p in cache]
+    ok_paths = [p for p in images if p not in broken]
+    if not ok_paths:
+        return {}, broken
     img = np.stack([cache[p][1] for p in ok_paths]).astype(np.float32)
     logits = scale * img @ text.T
     logits -= logits.max(1, keepdims=True)
     probs = np.exp(logits)
     probs /= probs.sum(1, keepdims=True)
+    return score(keys, probs, ok_paths, args), broken
 
-    rows, flagged = [], []
-    folder_scores = {}  # folder -> [(prob, path)] for picking reference images
-    for i, path in enumerate(ok_paths):
+
+def score(keys, probs, paths, args):
+    key_index = {k: i for i, k in enumerate(keys)}
+    non_dog_idx = [key_index[k] for k in NON_DOG_LABELS]
+    out = {}
+    for i, path in enumerate(paths):
         folder = path.split("/")[0]
         pr = probs[i]
         order = np.argsort(-pr)
@@ -235,75 +267,131 @@ def main():
             group = [key_index[g] for g in group_of(folder) if g in key_index]
             folder_prob = float(pr[group].sum())
             rank = int(min(np.where(np.isin(order, group))[0])) + 1
-            folder_scores.setdefault(folder, []).append((folder_prob, path))
 
         if non_dog >= args.non_dog_conf:
             reason = "not a dog?"
         elif rank is not None and rank > args.top_k and top[0][1] >= args.min_conf:
             reason = "breed mismatch?"
 
-        rows.append({
-            "path": path, "folder": folder, "flag": reason,
-            "folder_prob": "" if folder_prob is None else f"{folder_prob:.3f}",
-            "folder_rank": "" if rank is None else rank,
-            "non_dog_prob": f"{non_dog:.3f}",
-            **{f"guess{n + 1}": k for n, (k, _) in enumerate(top)},
-            **{f"guess{n + 1}_prob": f"{v:.3f}" for n, (_, v) in enumerate(top)},
-        })
-        if reason:
-            flagged.append({
-                "path": path, "folder": folder, "reason": reason,
-                "folder_prob": folder_prob, "folder_rank": rank, "non_dog": non_dog,
-                "top": top,
-                # Sort key: how much more the model believes its top guess than the folder.
-                "score": (non_dog if reason == "not a dog?" else top[0][1] - (folder_prob or 0)),
-            })
-    for p in broken:
-        flagged.append({"path": p, "folder": p.split("/")[0], "reason": "unreadable image",
-                        "folder_prob": None, "folder_rank": None, "non_dog": None, "top": [], "score": 2.0})
-        rows.append({"path": p, "folder": p.split("/")[0], "flag": "unreadable image"})
+        out[path] = {
+            "reason": reason, "folder_prob": folder_prob, "folder_rank": rank, "non_dog": non_dog, "top": top,
+            # Sort key: how much more the model believes its top guess than the folder.
+            "score": non_dog if reason == "not a dog?" else top[0][1] - (folder_prob or 0),
+        }
+    return out
 
-    flagged.sort(key=lambda f: -f["score"])
-    flagged_set = {f["path"] for f in flagged}
 
-    csv_path = args.out / "results.csv"
+def write_csv(path, images, results, broken):
     fields = ["path", "folder", "flag", "folder_prob", "folder_rank", "non_dog_prob"] + \
              [f"guess{n}{s}" for n in range(1, 6) for s in ("", "_prob")]
-    with open(csv_path, "w", newline="") as fh:
+    with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
-        w.writerows(rows)
+        for p in images:
+            folder = p.split("/")[0]
+            if p in broken:
+                w.writerow({"path": p, "folder": folder, "flag": "unreadable image"})
+                continue
+            r = results[p]
+            w.writerow({
+                "path": p, "folder": folder, "flag": r["reason"],
+                "folder_prob": "" if r["folder_prob"] is None else f"{r['folder_prob']:.3f}",
+                "folder_rank": "" if r["folder_rank"] is None else r["folder_rank"],
+                "non_dog_prob": f"{r['non_dog']:.3f}",
+                **{f"guess{n + 1}": k for n, (k, _) in enumerate(r["top"])},
+                **{f"guess{n + 1}_prob": f"{v:.3f}" for n, (_, v) in enumerate(r["top"])},
+            })
 
-    # Reference photos: the 4 images per breed the model is most sure about.
-    samples = {}
-    for folder, scored in folder_scores.items():
-        scored = [s for s in scored if s[1] not in flagged_set]
-        samples[folder] = [p for _, p in sorted(scored, reverse=True)[:4]]
+
+def main():
+    args = parse_args()
+    root = args.images.resolve()
+    if not root.is_dir():
+        sys.exit(f"Image folder not found: {root}\nRun `make fetch-images` from the repo root first.")
+    args.out.mkdir(parents=True, exist_ok=True)
+    device = pick_device(args.device)
+
+    images = find_images(root, args.breeds)
+    if not images:
+        sys.exit(f"No images found in {root}")
+    breed_folders = all_breed_folders(root)
+    labels = [(f, display_name(f)) for f in breed_folders] + list(NON_DOG_LABELS.items())
+    models = [m for m in MODELS if m in args.models]
+    print(f"{len(images)} images in {root}, {len(breed_folders)} breed labels, "
+          f"models: {', '.join(MODELS[m]['label'] for m in models)}, device={device}")
+
+    print("Hashing images...")
+    sizes = {p: (root / p).stat().st_size for p in images}
+    hashes = {p: content_hash(root / p) for p in images}
+
+    results, broken = {}, set()
+    for m in models:
+        results[m], model_broken = run_model(m, args, root, images, hashes, sizes, labels, device)
+        broken |= model_broken
+        csv_path = args.out / f"results-{m}.csv"
+        write_csv(csv_path, images, results[m], model_broken)
+        flagged = sum(1 for r in results[m].values() if r["reason"])
+        print(f"[{MODELS[m]['label']}] flagged {flagged} of {len(images)}, {len(model_broken)} unreadable  ->  {csv_path}")
+
+    # One report item per image that any model flagged, with every model's view of it.
+    items = []
+    for p in images:
+        folder = p.split("/")[0]
+        if p in broken:
+            items.append({"path": p, "folder": folder, "flaggedBy": [], "reasons": ["unreadable image"],
+                          "results": {}, "sort": [len(models) + 1, 2.0]})
+            continue
+        per_model = {m: results[m][p] for m in models}
+        flagged_by = [m for m in models if per_model[m]["reason"]]
+        if not flagged_by:
+            continue
+        items.append({
+            "path": p, "folder": folder, "flaggedBy": flagged_by,
+            "reasons": sorted({per_model[m]["reason"] for m in flagged_by}),
+            "results": {m: {k: v for k, v in r.items() if k != "score"} for m, r in per_model.items()},
+            # Images every model flags first, then the most confident disagreement.
+            "sort": [len(flagged_by), max(per_model[m]["score"] for m in flagged_by)],
+        })
+    items.sort(key=lambda it: (-it["sort"][0], -it["sort"][1]))
+    flagged_set = {it["path"] for it in items}
+
+    # Reference photos: the 4 unflagged images per breed the models are most sure about.
+    folder_scores = {}
+    for p in images:
+        folder = p.split("/")[0]
+        if p in flagged_set or folder in SKIP_BREED_CHECK:
+            continue
+        folder_scores.setdefault(folder, []).append(
+            (sum(results[m][p]["folder_prob"] for m in models) / len(models), p))
+    samples = {f: [p for _, p in sorted(s, reverse=True)[:4]] for f, s in folder_scores.items()}
 
     data = {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "model": f"{args.model} / {args.pretrained}",
+        "models": [{"key": m, "label": MODELS[m]["label"],
+                    "name": f"{MODELS[m]['model']} / {MODELS[m]['pretrained']}"} for m in models],
         "settings": {"top_k": args.top_k, "min_conf": args.min_conf, "non_dog_conf": args.non_dog_conf},
         "checked": len(images),
-        "imageRoot": os.path.relpath(repo, args.out.resolve()).replace(os.sep, "/") + "/",
+        "imageRoot": Path(os.path.relpath(root, args.out.resolve())).as_posix() + "/",
         "breeds": {f: display_name(f) for f in breed_folders},
         "nonDog": NON_DOG_LABELS,
         "samples": samples,
-        "items": flagged,
+        "items": items,
     }
     template = (HERE / "report_template.html").read_text()
     payload = json.dumps(data).replace("</", "<\\/")
     report = template.replace("/*__DATA__*/null", payload).replace("__TITLE__", html.escape(
-        f"Breed check: {len(flagged)} flagged of {len(images)}"))
+        f"Breed check: {len(items)} flagged of {len(images)}"))
     report_path = args.out / "report.html"
     report_path.write_text(report)
 
-    counts = {}
-    for f in flagged:
-        counts[f["reason"]] = counts.get(f["reason"], 0) + 1
-    print(f"\nFlagged {len(flagged)} of {len(images)} images: " +
-          ", ".join(f"{n} {r}" for r, n in counts.items()))
-    print(f"  {csv_path}\n  {report_path}")
+    print(f"\n{len(items)} of {len(images)} images flagged by at least one model:")
+    for n in range(len(models), 0, -1):
+        count = sum(1 for it in items if len(it["flaggedBy"]) == n)
+        what = "all models" if n == len(models) and n > 1 else f"{n} model{'s' * (n > 1)}"
+        print(f"  {count} flagged by {what}")
+    if broken:
+        print(f"  {len(broken)} unreadable")
+    print(f"  {report_path}")
 
 
 if __name__ == "__main__":

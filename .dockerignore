@@ -18,6 +18,7 @@ manifest.nul
 *_rsa
 
 README.md
+CLASSIFY.md
 Makefile
 run-secret.sh
 tools
