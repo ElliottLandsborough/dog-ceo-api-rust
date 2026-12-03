@@ -1,0 +1,6 @@
+torch>=2.2
+open_clip_torch>=2.24
+pillow>=10
+numpy>=1.26
+transformers>=4.40  # SigLIP tokenizer
+sentencepiece>=0.2
