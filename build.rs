@@ -1,12 +1,18 @@
 use std::fs;
 
-#[path = "src/breed_folder.rs"]
-mod breed_folder;
+// Shared with the server. build.rs only needs the checks, not the parsed fields.
+#[allow(dead_code)]
+#[path = "src/manifest.rs"]
+mod manifest;
 
-/// Fails the Cargo build if manifest entries are not UTF-8 JPGs with valid breed folders,
-/// or are not in sorted order (which fixes the order of every image list the API returns).
+/// Fails the Cargo build if any manifest entry breaks the rules in
+/// `manifest::parse_manifest_entry`, or if the entries are not in sorted order
+/// (which fixes the order of every image list the API returns).
+///
+/// The server embeds this same file, so it can treat every entry as valid.
 fn main() {
     println!("cargo:rerun-if-changed=manifest.nul");
+    println!("cargo:rerun-if-changed=src/manifest.rs");
 
     let manifest = fs::read("manifest.nul")
         .unwrap_or_else(|error| panic!("failed to read manifest.nul: {error}"));
@@ -28,43 +34,11 @@ fn main() {
         }
         previous = Some(entry);
 
-        std::str::from_utf8(entry).unwrap_or_else(|error| {
+        if let Err(error) = manifest::parse_manifest_entry(entry) {
             panic!(
-                "manifest path is not valid UTF-8 ({error}): {}",
-                String::from_utf8_lossy(entry)
-            )
-        });
-
-        if !entry.ends_with(b".jpg") {
-            panic!(
-                "manifest.nul entry is not a .jpg file: {}",
+                "invalid manifest.nul entry '{}': {error}",
                 String::from_utf8_lossy(entry)
             );
         }
-
-        let relative_path = entry.strip_prefix(b"dog-api-images/").unwrap_or_else(|| {
-            panic!(
-                "manifest entry is missing the dog-api-images/ prefix: {}",
-                String::from_utf8_lossy(entry)
-            )
-        });
-        let Some(folder_end) = relative_path.iter().position(|byte| *byte == b'/') else {
-            panic!(
-                "manifest entry has no breed folder: {}",
-                String::from_utf8_lossy(entry)
-            );
-        };
-        let folder = std::str::from_utf8(&relative_path[..folder_end]).unwrap_or_else(|_| {
-            panic!(
-                "manifest breed folder is not valid UTF-8: {}",
-                String::from_utf8_lossy(entry)
-            )
-        });
-        breed_folder::parse_breed_folder(folder).unwrap_or_else(|error| {
-            panic!(
-                "invalid breed folder '{folder}' in manifest entry '{}': {error}",
-                String::from_utf8_lossy(entry)
-            )
-        });
     }
 }

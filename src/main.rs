@@ -1,4 +1,4 @@
-mod breed_folder;
+mod manifest;
 
 use ahash::AHashMap;
 use axum::{
@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-use breed_folder::{MAX_BREED_SEGMENT_LEN, parse_breed_folder};
+use manifest::{MAX_BREED_SEGMENT_LEN, parse_manifest_entry};
 
 // musl's built-in allocator is slow under multi-threaded load, and every request allocates.
 #[global_allocator]
@@ -58,12 +58,6 @@ struct ManifestImage {
     sub_breed: Option<&'static str>,
 }
 
-enum ManifestEntryResult {
-    Image(ManifestImage),
-    Directory,
-    Skipped,
-}
-
 /// Returns a reference to a uniformly selected item, or `None` for an empty slice.
 fn pick_random_ref<T>(items: &[T]) -> Option<&T> {
     if items.is_empty() {
@@ -80,49 +74,28 @@ fn choose_multiple_shuffled<I: IntoIterator>(source: I, amount: usize) -> Vec<I:
     selected
 }
 
-/// Parses the NUL-delimited manifest and counts skipped files, excluding directories.
-fn parse_manifest(bytes: &'static [u8]) -> (Vec<ManifestImage>, usize) {
-    let mut images = Vec::new();
-    let mut skipped_files = 0;
-
-    for entry in bytes.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-        match parse_manifest_entry(entry) {
-            ManifestEntryResult::Image(image) => images.push(image),
-            ManifestEntryResult::Directory => {}
-            ManifestEntryResult::Skipped => skipped_files += 1,
-        }
-    }
-
-    (images, skipped_files)
-}
-
-/// Classifies a manifest path as an image, a directory, or a skipped file.
-fn parse_manifest_entry(entry: &'static [u8]) -> ManifestEntryResult {
-    if entry.ends_with(b"/") {
-        return ManifestEntryResult::Directory;
-    }
-
-    let path_str = std::str::from_utf8(entry)
-        .unwrap_or_else(|error| panic!("manifest path is not valid UTF-8: {error}"));
-    let trimmed = path_str.strip_prefix("dog-api-images/").unwrap_or(path_str);
-    let Some((folder, image_path)) = trimmed.split_once('/') else {
-        return ManifestEntryResult::Skipped;
-    };
-    let file_name = image_path.rsplit('/').next().unwrap_or_default();
-
-    if folder.is_empty() || file_name.len() <= ".jpg".len() || !file_name.ends_with(".jpg") {
-        return ManifestEntryResult::Skipped;
-    }
-
-    let (breed, sub_breed) = parse_breed_folder(folder).unwrap_or_else(|error| {
-        panic!("invalid breed folder '{folder}' in manifest path '{path_str}': {error}")
-    });
-
-    ManifestEntryResult::Image(ManifestImage {
-        url: to_public_url(path_str),
-        breed,
-        sub_breed,
-    })
+/// Parses the NUL-delimited manifest embedded in the binary.
+///
+/// build.rs checks every entry of this same file with `parse_manifest_entry` and fails
+/// the build on any error, so a panic here means the binary skipped that check.
+fn parse_manifest(bytes: &'static [u8]) -> Vec<ManifestImage> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry = parse_manifest_entry(entry).unwrap_or_else(|error| {
+                panic!(
+                    "invalid manifest entry '{}': {error}",
+                    String::from_utf8_lossy(entry)
+                )
+            });
+            ManifestImage {
+                url: to_public_url(entry.path),
+                breed: entry.breed,
+                sub_breed: entry.sub_breed,
+            }
+        })
+        .collect()
 }
 
 struct AppState {
@@ -948,10 +921,9 @@ async fn sub_breed_info_endpoint(
     breed_info_not_found()
 }
 
-/// Converts a manifest path string into its public Dog CEO image URL.
+/// Converts a manifest path below `dog-api-images/` into its public Dog CEO image URL.
 fn to_public_url(path: &str) -> String {
-    let trimmed = path.strip_prefix("dog-api-images/").unwrap_or(path);
-    format!("https://images.dog.ceo/breeds/{trimmed}")
+    format!("https://images.dog.ceo/breeds/{path}")
 }
 
 /// Parses an unsigned decimal count; malformed, zero, or out-of-range input becomes one.
@@ -1131,7 +1103,7 @@ fn build_sub_breed_image_map(
 
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
-    let (manifest_images, skipped_files) = parse_manifest(MANIFEST_BYTES);
+    let manifest_images = parse_manifest(MANIFEST_BYTES);
     let breeds = build_breed_map(&manifest_images);
     let breed_count = breeds.len();
     let main_breeds: Vec<String> = breeds.keys().cloned().collect();
@@ -1154,7 +1126,6 @@ async fn run_server() {
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
     let sub_breed_images = build_sub_breed_image_map(&manifest_images);
     let urls: Vec<String> = manifest_images.into_iter().map(|image| image.url).collect();
-    println!("Skipped {skipped_files} manifest files");
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {breed_count} breeds");
 
@@ -1873,20 +1844,45 @@ mod tests {
         assert!(parse_port("abc").is_err());
     }
 
-    /// Filters files the parser cannot use and counts them without counting directories.
+    /// The one set of rules build.rs applies to every manifest entry.
     #[test]
-    fn parse_manifest_keeps_only_jpg_files_in_breed_folders() {
-        let manifest = b"dog-api-images/\0\
-            dog-api-images//bad.jpg\0\
-            dog-api-images/beagle/notes.txt\0\
-            dog-api-images/beagle/\0\
-            dog-api-images/beagle.jpg\0\
-            dog-api-images/beagle/solo.jpg\0\
+    fn parse_manifest_entry_accepts_only_jpgs_in_breed_folders() {
+        assert_eq!(
+            parse_manifest_entry(b"dog-api-images/hound-afghan/n02088094_1003.jpg"),
+            Ok(manifest::ManifestEntry {
+                path: "hound-afghan/n02088094_1003.jpg",
+                breed: "hound",
+                sub_breed: Some("afghan"),
+            })
+        );
+
+        for invalid in [
+            &b"dog-api-images/"[..],
+            b"dog-api-images/beagle/",
+            b"dog-api-images//bad.jpg",
+            b"dog-api-images/beagle.jpg",
+            b"dog-api-images/beagle/notes.txt",
+            b"dog-api-images/beagle/.jpg",
+            b"dog-api-images/Beagle/solo.jpg",
+            b"dog-api-images/beagle/\xff.jpg",
+            b"beagle/solo.jpg",
+        ] {
+            assert!(
+                parse_manifest_entry(invalid).is_err(),
+                "{}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+    }
+
+    /// Builds image URLs and breed maps from a manifest of valid entries.
+    #[test]
+    fn parse_manifest_builds_urls_and_breed_maps() {
+        let manifest = b"dog-api-images/beagle/solo.jpg\0\
             dog-api-images/beagle-english/sub.jpg\0";
 
-        let (images, skipped_files) = parse_manifest(manifest);
+        let images = parse_manifest(manifest);
 
-        assert_eq!(skipped_files, 3);
         assert_eq!(
             images,
             vec![
@@ -1939,15 +1935,15 @@ mod tests {
     #[test]
     fn parse_breed_folder_enforces_route_segment_rules() {
         assert_eq!(
-            parse_breed_folder("danishswedish-farmdog"),
+            manifest::parse_breed_folder("danishswedish-farmdog"),
             Ok(("danishswedish", Some("farmdog")))
         );
-        assert_eq!(parse_breed_folder("beagle"), Ok(("beagle", None)));
-        assert!(parse_breed_folder("breed-sub-breed").is_err());
-        assert!(parse_breed_folder("German-shepherd").is_err());
-        assert!(parse_breed_folder("breed-list").is_err());
-        assert!(parse_breed_folder("images").is_err());
-        assert!(parse_breed_folder(&"a".repeat(MAX_BREED_SEGMENT_LEN + 1)).is_err());
+        assert_eq!(manifest::parse_breed_folder("beagle"), Ok(("beagle", None)));
+        assert!(manifest::parse_breed_folder("breed-sub-breed").is_err());
+        assert!(manifest::parse_breed_folder("German-shepherd").is_err());
+        assert!(manifest::parse_breed_folder("breed-list").is_err());
+        assert!(manifest::parse_breed_folder("images").is_err());
+        assert!(manifest::parse_breed_folder(&"a".repeat(MAX_BREED_SEGMENT_LEN + 1)).is_err());
     }
 
     /// Rejects empty, nonalphabetic, non-ASCII, and overlong breed segments.
