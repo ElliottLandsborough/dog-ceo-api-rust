@@ -91,7 +91,7 @@ test:
 	$(CARGO) test
 
 headers:
-	./scripts/check_public_headers.sh
+	./tools/scripts/check_public_headers.sh
 
 build:
 	$(CARGO) build
@@ -106,10 +106,10 @@ run-prod:
 	./run-prod.sh
 
 parity:
-	./scripts/parity_check.sh
+	./tools/scripts/parity_check.sh
 
 parity-start:
-	./scripts/parity_check.sh --start-local
+	./tools/scripts/parity_check.sh --start-local
 
 clean:
 	$(CARGO) clean
@@ -235,4 +235,4 @@ LOCAL  ?= http://localhost:3000
 REMOTE ?= https://dog.ceo
 
 compare-subbreed-outputs: ## Compare the local server with prod
-	@bash scripts/compare_subbreeds_local_remote.sh $(LOCAL) $(REMOTE)
+	@bash ./tools/scripts/compare_subbreeds_local_remote.sh $(LOCAL) $(REMOTE)

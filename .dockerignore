@@ -20,7 +20,7 @@ manifest.nul
 README.md
 Makefile
 run-secret.sh
-scripts
+tools
 
 # Never bypass scanning or file-type validation for image input.
 !tempimages/**

@@ -31,7 +31,7 @@ HEAD request"
 IGNORE="${IGNORE-$DEFAULT_IGNORE}"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$DIR/.." && pwd)"
+ROOT="$(cd "$DIR/../.." && pwd)"
 TEST="$DIR/test_subbreeds.sh"
 LOCAL_BASE="$LOCAL$LOCAL_PREFIX"
 
