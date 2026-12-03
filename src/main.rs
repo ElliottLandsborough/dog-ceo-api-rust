@@ -13,12 +13,25 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
 
 use breed_folder::{MAX_BREED_SEGMENT_LEN, parse_breed_folder};
+
+// musl's built-in allocator is slow under multi-threaded load, and every request allocates.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 type FastMap<K, V> = AHashMap<K, V>;
 type UrlId = usize;
@@ -30,6 +43,11 @@ const MAX_RANDOM_IMAGES_PER_REQUEST: usize = 1_000;
 const MAX_MULTI_BREED_QUERY_BYTES: usize = 32 * 1024;
 const MAX_MULTI_BREED_VALUES: usize = 256;
 const MAX_INVALID_BREED_DISPLAY_LEN: usize = 50;
+/// How long a client has to send a request's headers. The same timer runs while an
+/// idle keep-alive connection waits for its next request, so it also closes those.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long shutdown waits for in-flight requests before exiting anyway.
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const INVALID_MULTI_BREED_MESSAGE: &str =
     "Breed not found (main breed does not exist or is invalid)";
 
@@ -1204,15 +1222,74 @@ async fn run_server() {
         Err(std::env::VarError::NotPresent) => DEFAULT_PORT,
         Err(std::env::VarError::NotUnicode(_)) => panic!("PORT must be valid UTF-8"),
     };
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+    let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .expect("failed to bind server");
 
     println!("Listening on http://0.0.0.0:{port}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    serve(listener, app, HEADER_READ_TIMEOUT, shutdown_signal()).await;
+}
+
+/// Serves HTTP/1 connections until `shutdown` completes, then drains them.
+///
+/// Used instead of `axum::serve`, which sets no timer, so hyper's header-read timeout
+/// never runs: a client could hold a connection open forever by sending headers slowly,
+/// or by sending nothing. Here each connection is closed once it has spent
+/// `header_timeout` waiting for a request's headers, whether mid-request or idle.
+async fn serve(
+    listener: TcpListener,
+    app: Router,
+    header_timeout: Duration,
+    shutdown: impl Future<Output = ()>,
+) {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(header_timeout);
+    let graceful = GracefulShutdown::new();
+    let mut shutdown = pin!(shutdown);
+
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    handle_accept_error(error).await;
+                    continue;
+                }
+            },
+            () = &mut shutdown => break,
+        };
+        let service = TowerToHyperService::new(app.clone());
+        let connection = graceful.watch(http.serve_connection(TokioIo::new(stream), service));
+        tokio::spawn(async move {
+            // A client that disconnects or times out is not a server error.
+            let _ = connection.await;
+        });
+    }
+
+    // Stop accepting, close idle connections, and let in-flight requests finish.
+    drop(listener);
+    if tokio::time::timeout(SHUTDOWN_GRACE_PERIOD, graceful.shutdown())
         .await
-        .expect("server encountered an error");
+        .is_err()
+    {
+        println!("Shutdown grace period elapsed; closing remaining connections");
+    }
+}
+
+/// Matches `axum::serve`: errors from a single failed connection are skipped, and other
+/// errors (such as running out of file descriptors) pause accepting for a second.
+async fn handle_accept_error(error: std::io::Error) {
+    use std::io::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    ) {
+        return;
+    }
+    eprintln!("accept error: {error}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 /// Waits for Ctrl+C or SIGTERM so the HTTP server can drain active connections.
@@ -1319,6 +1396,77 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// Starts `serve` on a random local port with a short header timeout. Sending on
+    /// the returned channel triggers shutdown; the handle finishes once serving stops.
+    async fn start_test_server(
+        header_timeout: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, app, header_timeout, async {
+            let _ = stop_rx.await;
+        }));
+        (addr, stop_tx, server)
+    }
+
+    /// Reads until the server closes the connection, failing if that takes over `limit`.
+    async fn read_until_closed(stream: &mut tokio::net::TcpStream, limit: Duration) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut received = Vec::new();
+        tokio::time::timeout(limit, stream.read_to_end(&mut received))
+            .await
+            .expect("server did not close the connection in time")
+            .ok();
+        received
+    }
+
+    #[tokio::test]
+    async fn slow_request_headers_are_cut_off() {
+        use tokio::io::AsyncWriteExt;
+
+        let (addr, _stop, _server) = start_test_server(Duration::from_millis(200)).await;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Start a request but never finish its headers.
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+
+        let started = std::time::Instant::now();
+        read_until_closed(&mut stream, Duration::from_secs(5)).await;
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_requests_work_and_idle_connections_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, stop, server) = start_test_server(Duration::from_millis(300)).await;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        for _ in 0..2 {
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("ok"), "{response}");
+        }
+
+        // Left idle, the keep-alive connection is closed after the header timeout.
+        assert!(read_until_closed(&mut stream, Duration::from_secs(5)).await.is_empty());
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server did not shut down")
+            .unwrap();
     }
 
     async fn response_json(response: Response) -> serde_json::Value {

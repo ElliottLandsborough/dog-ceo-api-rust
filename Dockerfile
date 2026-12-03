@@ -7,8 +7,11 @@ FROM rust:trixie AS manifest-builder
 WORKDIR /images
 COPY --from=prepared-images /app/ /images/
 
+# Sorted bytewise (LC_ALL=C), so image lists come out in the same order on every
+# build: by breed folder, then file name. build.rs rejects an unsorted manifest.
 RUN mkdir -p /manifest && \
-  find /images -type f -printf 'dog-api-images/%P\0' > /manifest/manifest.nul
+  find /images -type f -printf 'dog-api-images/%P\0' > /tmp/manifest.unsorted && \
+  LC_ALL=C sort -z /tmp/manifest.unsorted > /manifest/manifest.nul
 
 # Buildx exports this stage's manifest to the project root on the host.
 FROM scratch AS manifest-export
@@ -20,9 +23,9 @@ FROM rust:trixie AS rust-builder
 # Avoid prompts from apt
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install runtime utilities and certificates
+# musl-tools provides musl-gcc, which mimalloc's C code needs for the musl target.
 RUN apt-get update && \
-    apt-get install -y ca-certificates && \
+    apt-get install -y --no-install-recommends ca-certificates musl-tools && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

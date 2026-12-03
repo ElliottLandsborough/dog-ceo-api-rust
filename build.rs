@@ -3,17 +3,31 @@ use std::fs;
 #[path = "src/breed_folder.rs"]
 mod breed_folder;
 
-/// Fails the Cargo build if manifest entries are not UTF-8 JPGs with valid breed folders.
+/// Fails the Cargo build if manifest entries are not UTF-8 JPGs with valid breed folders,
+/// or are not in sorted order (which fixes the order of every image list the API returns).
 fn main() {
     println!("cargo:rerun-if-changed=manifest.nul");
 
     let manifest = fs::read("manifest.nul")
         .unwrap_or_else(|error| panic!("failed to read manifest.nul: {error}"));
 
+    let mut previous: Option<&[u8]> = None;
     for entry in manifest
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
     {
+        if let Some(previous) = previous
+            && previous >= entry
+        {
+            panic!(
+                "manifest.nul is not sorted, or has a duplicate, at '{}' after '{}'. \
+                 Regenerate it with `make refresh-manifest`, which sorts it bytewise.",
+                String::from_utf8_lossy(entry),
+                String::from_utf8_lossy(previous)
+            );
+        }
+        previous = Some(entry);
+
         std::str::from_utf8(entry).unwrap_or_else(|error| {
             panic!(
                 "manifest path is not valid UTF-8 ({error}): {}",

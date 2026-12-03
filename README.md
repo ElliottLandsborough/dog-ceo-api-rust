@@ -24,8 +24,12 @@ sub-breeds have an empty array. Missing or empty breed values return `400`;
 invalid or unknown breed names return `404`. Requests are limited to 256 breed
 values and a 32 KiB query string.
 Invalid or unknown breed errors use a fixed message and include an
-`invalid_breed` field containing up to 50 lowercase ASCII letters from the
-rejected value; other errors omit this field.
+`invalid_breed` field with the rejected value as sent, percent-encoded:
+letters, digits and `-` `.` `_` `~` stay as they are, and every other byte
+becomes `%XX` (so `pug dog` is `pug%20dog`). Letter case is kept, and
+surrounding whitespace is trimmed first. The field is at most 50 characters and
+is only cut between whole characters, never mid-escape. Other errors omit this
+field.
 
 Example response:
 
