@@ -7,13 +7,13 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN freshclam
-
 WORKDIR /app
 
 COPY tempimages/ /app/
 
-RUN clamscan --recursive --infected --no-summary . && echo "clamscan: clean"
+# Update the virus database in the same step as the scan so it is never a stale cached layer.
+RUN freshclam && \
+    clamscan --recursive --infected --no-summary . && echo "clamscan: clean"
 
 RUN find . -depth -iregex ".*\.\(jpg\|jpeg\|png\|webp\)" -type f -exec bash -c 'base=${0%.*} ext=${0##*.} a=${base,,}.${ext,,}; [ "$a" != "$0" ] && mv -- "$0" "$a"' {} \;
 
