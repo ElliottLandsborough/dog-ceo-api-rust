@@ -21,6 +21,7 @@ README.md
 CLASSIFY.md
 Makefile
 run-secret.sh
+run-all.sh
 tools
 
 # Never bypass scanning or file-type validation for image input.
