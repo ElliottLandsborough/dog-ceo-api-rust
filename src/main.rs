@@ -1195,11 +1195,17 @@ async fn run_server() {
         Err(std::env::VarError::NotPresent) => DEFAULT_PORT,
         Err(std::env::VarError::NotUnicode(_)) => panic!("PORT must be valid UTF-8"),
     };
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
-        .expect("failed to bind server");
+    // Listen on [::], which takes IPv6 and IPv4 connections. Podman forwards the
+    // host port over both, and an IPv4-only listener resets the IPv6 ones. Falls
+    // back to IPv4 only where the machine has no IPv6.
+    let listener = match TcpListener::bind(("::", port)).await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind(("0.0.0.0", port))
+            .await
+            .expect("failed to bind server"),
+    };
 
-    println!("Listening on http://0.0.0.0:{port}");
+    println!("Listening on http://{}", listener.local_addr().unwrap());
     serve(listener, app, HEADER_READ_TIMEOUT, shutdown_signal()).await;
 }
 
