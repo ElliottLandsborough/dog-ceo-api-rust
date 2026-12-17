@@ -3,7 +3,7 @@ SHELL := /bin/bash
 CARGO ?= $(HOME)/.cargo/bin/cargo
 TARGET_CPU ?= x86-64-v3
 
-RUNTIME_IMAGE_NAME ?= dog-ceo-api-rust:runtime
+RUNTIME_IMAGE_NAME ?= localhost/dog-ceo-api-rust:runtime
 RUNTIME_IMAGE_TAR ?= dog_ceo_api_rust_runtime.tar
 IMAGES_IMAGE_NAME ?= dog-ceo-static:images
 IMAGES_IMAGE_TAR ?= dog_ceo_static_images.tar
@@ -14,6 +14,12 @@ R2_ENDPOINT_URL ?=
 R2_BUCKET ?=
 R2_PREFIX ?= breeds
 R2_DESTINATION = s3://$(R2_BUCKET)$(if $(strip $(R2_PREFIX)),/$(strip $(R2_PREFIX)))
+# Where deploy-to-production runs the API: an SSH alias from ~/.ssh/config,
+# and the port on that server, which the load balancer's nginx forwards to.
+DEPLOY_HOST ?= tango-delta-001-deploy
+DEPLOY_PORT ?= 10081
+PUBLIC_URL ?= https://dog.ceo
+# The static images targets below still use these.
 REMOTE_HOST ?= tango-delta-001-deploy
 REMOTE_SSH_USER ?= deploy
 REMOTE_CONN ?= $(REMOTE_SSH_USER)@$(REMOTE_HOST)
@@ -21,10 +27,7 @@ REMOTE_PLATFORM ?= linux/amd64
 LOCAL_PLATFORM ?= linux/arm64
 REMOTE_ENGINE ?= podman
 REMOTE_BASE_DIR ?= /home/$(REMOTE_SSH_USER)/dog-ceo-api-rust
-APP_BASENAME ?= dog_ceo_api_rust
 IMAGES_CONTAINER_NAME ?= dog_ceo_api_images
-HOST_PORT ?= 10081
-CONTAINER_PORT ?= 3000
 IMAGES_HOST_PORT ?= 10080
 IMAGES_CONTAINER_PORT ?= 8080
 REMOTE_TMPFS ?= /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -37,7 +40,7 @@ BREED_CHECK_ARGS ?=
 
 .PHONY: help check test headers build build-release run run-prod parity parity-start clean \
 	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader deploy-to-r2 require-r2-config save-static-image save-runtime-image \
-	send-image run-remote run-remote-static stop-remote-static run-remote-images deploy-to-production delete-local-tars remote-logs remote-logs-static remote-logs-images \
+	run-remote-static stop-remote-static run-remote-images deploy-to-production verify-remote delete-local-tars remote-logs remote-logs-static remote-logs-images \
 	compare-subbreed-outputs breed-check-setup breed-check
 
 help:
@@ -65,22 +68,22 @@ help:
 	@echo "  make build-static-image    - build static files image (linux/amd64, target=images)"
 	@echo "  make upload-r2             - mirror processed JPG files to Cloudflare R2"
 	@echo "  make save-image            - save both runtime and images images to tar files"
-	@echo "  make send-image            - upload both image tar files to remote host"
-	@echo "  make run-remote            - run API container published on host port $(HOST_PORT)"
 	@echo "  make run-remote-static     - run static files container published on host port $(IMAGES_HOST_PORT)"
 	@echo "  make run-remote-images     - alias for run-remote-static"
-	@echo "  make deploy-to-production  - test, build, ship, and run both runtime and images containers"
-	@echo "  make deploy-to-host HOST=x - ship + run existing tars on a single host (ssh alias)"
+	@echo "  make deploy-to-production  - check, test, build and run the API on $(DEPLOY_HOST), port $(DEPLOY_PORT)"
+	@echo "  make verify-remote         - check the API answers at $(PUBLIC_URL)/api"
 	@echo "  make remote-logs           - tail API logs from the remote host"
 	@echo "  make remote-logs-static    - tail static files logs from the remote host"
 	@echo "  make remote-logs-images    - alias for remote-logs-static"
 	@echo ""
-	@echo "Remote deploy vars:"
+	@echo "Deploy vars:"
+	@echo "  DEPLOY_HOST=$(DEPLOY_HOST)"
+	@echo "  DEPLOY_PORT=$(DEPLOY_PORT)"
+	@echo ""
+	@echo "Static images vars:"
 	@echo "  REMOTE_SSH_USER=$(REMOTE_SSH_USER)"
 	@echo "  REMOTE_ENGINE=$(REMOTE_ENGINE)"
 	@echo "  LOCAL_PLATFORM=$(LOCAL_PLATFORM)"
-	@echo "  HOST_PORT=$(HOST_PORT)"
-	@echo "  CONTAINER_PORT=$(CONTAINER_PORT)"
 	@echo "  REMOTE_TMPFS=$(REMOTE_TMPFS)"
 	@echo "  REMOTE_EXTRA_RUN_ARGS=$(REMOTE_EXTRA_RUN_ARGS)"
 	@echo "  PREPARED_IMAGES_IMAGE=$(PREPARED_IMAGES_IMAGE)"
@@ -197,29 +200,8 @@ save-runtime-image: build-runtime-image
 save-static-image: build-static-image
 	docker save $(IMAGES_IMAGE_NAME) -o $(IMAGES_IMAGE_TAR)
 
-send-image:
-	ssh $(REMOTE_CONN) "mkdir -p $(REMOTE_BASE_DIR) && chmod 700 $(REMOTE_BASE_DIR)"
-	scp $(RUNTIME_IMAGE_TAR) $(REMOTE_CONN):$(REMOTE_BASE_DIR)/$(RUNTIME_IMAGE_TAR)
-#	scp $(IMAGES_IMAGE_TAR) $(REMOTE_CONN):$(REMOTE_BASE_DIR)/$(IMAGES_IMAGE_TAR)
-
 delete-local-tars:
 	rm -f $(RUNTIME_IMAGE_TAR) $(IMAGES_IMAGE_TAR)
-
-run-remote:
-	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) load -i $(REMOTE_BASE_DIR)/$(RUNTIME_IMAGE_TAR)"
-	ssh $(REMOTE_CONN) 'set -euo pipefail; \
-	uid=$$(id -u); \
-	export XDG_RUNTIME_DIR="/run/user/$$uid"; \
-	export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$$uid/bus"; \
-	mkdir -p ~/.config/systemd/user; \
-	systemctl --user stop container-$(APP_BASENAME).service || true; \
-	$(REMOTE_ENGINE) rm -f $(APP_BASENAME) >/dev/null 2>&1 || true; \
-	$(REMOTE_ENGINE) run -d --restart unless-stopped --read-only --tmpfs $(REMOTE_TMPFS) --platform $(REMOTE_PLATFORM) -p $(HOST_PORT):$(CONTAINER_PORT) $(REMOTE_EXTRA_RUN_ARGS) -e PORT=$(CONTAINER_PORT) --name $(APP_BASENAME) $(RUNTIME_IMAGE_NAME); \
-	$(REMOTE_ENGINE) generate systemd --name $(APP_BASENAME) --files --new; \
-	mv -f container-$(APP_BASENAME).service ~/.config/systemd/user/; \
-	systemctl --user daemon-reload; \
-	systemctl --user enable --now container-$(APP_BASENAME).service'
-	ssh $(REMOTE_CONN) "rm -f $(REMOTE_BASE_DIR)/$(RUNTIME_IMAGE_TAR)"
 
 run-remote-static:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) load -i $(REMOTE_BASE_DIR)/$(IMAGES_IMAGE_TAR)"
@@ -234,10 +216,23 @@ stop-remote-static:
 
 run-remote-images: run-remote-static
 
-deploy-to-production: compare-subbreed-outputs parity-start headers test save-runtime-image send-image run-remote delete-local-tars
+# Checks the code against the live API and tests it, then builds the image and
+# hands it to scripts/deploy.sh, which runs it on the server as a systemd service.
+deploy-to-production: compare-subbreed-outputs parity-start headers test save-runtime-image
+	scripts/deploy.sh \
+		--host $(DEPLOY_HOST) \
+		--port $(DEPLOY_PORT) \
+		--image-tar $(RUNTIME_IMAGE_TAR)
+	rm -f $(RUNTIME_IMAGE_TAR)
+	$(MAKE) verify-remote
+
+# Retries for up to about 30 seconds while the new container starts.
+verify-remote:
+	curl -fsS -o /dev/null --retry 10 --retry-delay 3 --retry-all-errors $(PUBLIC_URL)/api/breeds/list/all
+	@echo "$(PUBLIC_URL)/api is up"
 
 remote-logs:
-	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(APP_BASENAME)"
+	ssh $(DEPLOY_HOST) podman logs -f dog_ceo_api_rust
 
 remote-logs-static:
 	ssh $(REMOTE_CONN) "$(REMOTE_ENGINE) logs -f $(IMAGES_CONTAINER_NAME)"

@@ -116,8 +116,26 @@ make push-prepared-images
 make deploy-to-production
 ```
 
-Production deployment first verifies the live JSON and image response headers,
-then runs the Rust tests before building or replacing the production container.
+Production deployment first compares sub-breed output and parity with the live
+API, verifies the live JSON and image response headers, and runs the Rust tests.
+Only then does it build the `linux/amd64` image for x86-64-v3, save it to a tar
+file and run [scripts/deploy.sh](scripts/deploy.sh), which:
+
+1. Copies the image to `~/dog-ceo-api-rust` on the server.
+2. Loads it into Podman and writes `~/.config/containers/systemd/dog-ceo-api-rust.container`.
+   This is a [Quadlet](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html)
+   file: Podman turns it into a systemd service, `dog-ceo-api-rust.service`, which
+   starts at boot and restarts the container if it stops. The server needs
+   lingering enabled for the deploy user (`loginctl enable-linger deploy`) so its
+   services run without a login.
+3. Restarts the service with the new image.
+4. Removes the previous image, which loading the new one leaves without a name.
+
+Finally it checks https://dog.ceo/api answers, retrying for about 30 seconds
+while the container starts (`make verify-remote` runs that check alone).
+
+The container runs read-only as a non-root user, with a 64 MB `/tmp`. On the
+server, `systemctl --user status dog-ceo-api-rust` shows the service.
 
 5. Check remote logs.
 ```bash
@@ -150,15 +168,17 @@ Default: `lhr.vultrcr.com/dogceo/dog-ceo-images-prep:latest`
 2. `PREPARED_IMAGE_PLATFORMS`
 Default: `linux/amd64,linux/arm64`
 
-3. `REMOTE_PLATFORM`
+3. `DEPLOY_HOST`
+Default: `tango-delta-001-deploy`. An SSH alias from `~/.ssh/config`, which
+supplies the address, user and key of the server `deploy-to-production` uses.
+
+4. `DEPLOY_PORT`
+Default: `10081`. The port on the server the API listens on. Any free port works,
+as long as the load balancer's nginx config for dog.ceo forwards to it. Inside
+the container the API always listens on 3000.
+
+5. `REMOTE_PLATFORM`
 Default: `linux/amd64`
-
-4. `HOST_PORT`
-Default: `10081`. Host-side port published for the API container.
-
-5. `CONTAINER_PORT`
-Default: `3000`. Used for the API container's internal port mapping and passed
-to the server as `PORT`.
 
 6. `LOCAL_PLATFORM`
 Default: `linux/arm64`
