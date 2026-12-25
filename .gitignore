@@ -8,3 +8,4 @@ dog_ceo_api_rust_images.tar
 *.pub
 run-secret.sh
 run-all.sh
+logs/

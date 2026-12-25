@@ -24,5 +24,7 @@ run-secret.sh
 run-all.sh
 tools
 
+logs/
+
 # Never bypass scanning or file-type validation for image input.
 !tempimages/**
