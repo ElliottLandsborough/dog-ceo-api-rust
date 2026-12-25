@@ -2231,6 +2231,370 @@ mod tests {
         assert_eq!(normalize_breed_segment(&too_long), None);
     }
 
+    /// A small manifest with known contents, so route tests can check exact
+    /// results: beagle has three images and no sub-breeds, hound has two
+    /// sub-breeds, and pembroke has a single image.
+    const TEST_MANIFEST: &[u8] = b"dog-api-images/beagle/b1.jpg\0\
+        dog-api-images/beagle/b2.jpg\0\
+        dog-api-images/beagle/b3.jpg\0\
+        dog-api-images/hound-afghan/a1.jpg\0\
+        dog-api-images/hound-afghan/a2.jpg\0\
+        dog-api-images/hound-basset/s1.jpg\0\
+        dog-api-images/pembroke/p1.jpg\0";
+
+    const PUBLIC_CACHE: &str = "public, max-age=300, s-maxage=600, stale-while-revalidate=30";
+
+    fn image(path: &str) -> String {
+        format!("https://images.dog.ceo/breeds/{path}")
+    }
+
+    /// Sends a GET through the full router and returns the status, the
+    /// Cache-Control header and the JSON body.
+    async fn call(app: &Router, uri: &str) -> (StatusCode, String, serde_json::Value) {
+        let response = app.clone().oneshot(multi_breed_request(uri)).await.unwrap();
+        let status = response.status();
+        let cache = response.headers()[CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .to_string();
+        (status, cache, response_json(response).await)
+    }
+
+    fn strings(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("expected an array, got {value}"))
+            .iter()
+            .map(|item| item.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn assert_distinct(items: &[String], uri: &str) {
+        assert_eq!(
+            items.iter().collect::<BTreeSet<_>>().len(),
+            items.len(),
+            "{uri} repeated an item: {items:?}"
+        );
+    }
+
+    /// The full-list routes return every breed, served from the JSON cached at startup.
+    #[tokio::test]
+    async fn list_routes_return_every_breed() {
+        let app = build_router(build_state(TEST_MANIFEST));
+
+        let (status, cache, body) = call(&app, "/breeds/list/all").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache, PUBLIC_CACHE);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "message": {"beagle": [], "hound": ["afghan", "basset"], "pembroke": []},
+                "status": "success"
+            })
+        );
+
+        let (status, cache, body) = call(&app, "/breeds/list").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache, PUBLIC_CACHE);
+        assert_eq!(
+            body,
+            serde_json::json!({"message": ["beagle", "hound", "pembroke"], "status": "success"})
+        );
+    }
+
+    /// Single random picks are strings; `{count}` routes return lists of distinct
+    /// items, capped at what exists, with a malformed or zero count meaning one.
+    #[tokio::test]
+    async fn random_routes_return_strings_or_distinct_lists() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        let all_images: Vec<String> = [
+            "beagle/b1.jpg",
+            "beagle/b2.jpg",
+            "beagle/b3.jpg",
+            "hound-afghan/a1.jpg",
+            "hound-afghan/a2.jpg",
+            "hound-basset/s1.jpg",
+            "pembroke/p1.jpg",
+        ]
+        .map(image)
+        .to_vec();
+        let main_breeds = ["beagle", "hound", "pembroke"].map(String::from).to_vec();
+
+        let (status, cache, body) = call(&app, "/breeds/image/random").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache, "no-store");
+        assert!(all_images.contains(&body["message"].as_str().unwrap().to_string()));
+
+        let (_, _, body) = call(&app, "/breeds/list/random").await;
+        assert!(main_breeds.contains(&body["message"].as_str().unwrap().to_string()));
+
+        let (_, _, body) = call(&app, "/breeds/list/all/random").await;
+        let picked = body["message"].as_object().unwrap();
+        assert_eq!(picked.len(), 1, "{body}");
+        let (breed, subs) = picked.iter().next().unwrap();
+        let expected_subs = if breed == "hound" {
+            serde_json::json!(["afghan", "basset"])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(subs, &expected_subs);
+
+        for (uri, expected_len, allowed) in [
+            ("/breeds/image/random/3", 3, &all_images),
+            ("/breeds/image/random/99", 7, &all_images),
+            ("/breeds/image/random/0", 1, &all_images),
+            ("/breeds/image/random/abc", 1, &all_images),
+            ("/breeds/list/random/2", 2, &main_breeds),
+            ("/breeds/list/random/99", 3, &main_breeds),
+            ("/breeds/list/random/1", 1, &main_breeds),
+            ("/breeds/list/random/0", 1, &main_breeds),
+        ] {
+            let (status, cache, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(cache, "no-store", "{uri}");
+            let items = strings(&body["message"]);
+            assert_eq!(items.len(), expected_len, "{uri}");
+            assert!(items.iter().all(|item| allowed.contains(item)), "{uri}");
+            assert_distinct(&items, uri);
+        }
+
+        for (uri, expected_len) in [
+            ("/breeds/list/all/random/2", 2),
+            ("/breeds/list/all/random/99", 3),
+            ("/breeds/list/all/random/abc", 1),
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let picked = body["message"].as_object().unwrap();
+            assert_eq!(picked.len(), expected_len, "{uri}");
+            if let Some(subs) = picked.get("hound") {
+                assert_eq!(subs, &serde_json::json!(["afghan", "basset"]), "{uri}");
+            }
+        }
+    }
+
+    /// Each breed-level `{count}` route has its own branch for a count of one,
+    /// and caps larger counts at the images or sub-breeds available.
+    #[tokio::test]
+    async fn breed_count_routes_handle_one_and_cap_at_what_exists() {
+        let app = build_router(build_state(TEST_MANIFEST));
+
+        for (uri, expected_len, prefix) in [
+            ("/breed/beagle/images/random/1", 1, "beagle/"),
+            ("/breed/beagle/images/random/2", 2, "beagle/"),
+            ("/breed/beagle/images/random/50", 3, "beagle/"),
+            ("/breed/hound/afghan/images/random/1", 1, "hound-afghan/"),
+            ("/breed/hound/afghan/images/random/50", 2, "hound-afghan/"),
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let items = strings(&body["message"]);
+            assert_eq!(items.len(), expected_len, "{uri}");
+            assert!(
+                items.iter().all(|url| url.starts_with(&image(prefix))),
+                "{uri}"
+            );
+            assert_distinct(&items, uri);
+        }
+
+        for (uri, expected_len) in [
+            ("/breed/hound/list/random/1", 1),
+            ("/breed/hound/list/random/50", 2),
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let items = strings(&body["message"]);
+            assert_eq!(items.len(), expected_len, "{uri}");
+            assert!(
+                items.iter().all(|sub| sub == "afghan" || sub == "basset"),
+                "{uri}"
+            );
+            assert_distinct(&items, uri);
+        }
+    }
+
+    /// An invalid main breed name is the main-breed 404 everywhere. On sub-breed
+    /// routes a well-formed but unknown main breed is the sub-breed 404, as on
+    /// dog.ceo. A breed without sub-breeds has its own 404 on the random sub-breed
+    /// routes. Breed errors are cached like breed data; other 404s are not.
+    #[tokio::test]
+    async fn breed_routes_return_the_right_not_found() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        let main = serde_json::json!({
+            "status": "error",
+            "message": "Breed not found (main breed does not exist)",
+            "code": 404
+        });
+        let sub = serde_json::json!({
+            "status": "error",
+            "message": "Breed not found (sub breed does not exist)",
+            "code": 404
+        });
+        let no_subs = serde_json::json!({
+            "status": "error",
+            "message": "Breed not found (no sub breeds exist for this main breed)",
+            "code": 404
+        });
+        let too_long = "a".repeat(MAX_BREED_SEGMENT_LEN + 1);
+
+        let mut cases = Vec::new();
+        for breed in ["hound1", "hound-x", "h%20ound", too_long.as_str()] {
+            for route in [
+                "images",
+                "images/random",
+                "images/random/2",
+                "list",
+                "list/random",
+                "list/random/2",
+                "afghan/images",
+                "afghan/images/random",
+                "afghan/images/random/2",
+            ] {
+                cases.push((format!("/breed/{breed}/{route}"), &main));
+            }
+        }
+        for route in ["images", "images/random", "images/random/2", "list"] {
+            cases.push((format!("/breed/nope/{route}"), &main));
+        }
+        for route in ["list/random", "list/random/2"] {
+            cases.push((format!("/breed/nope/{route}"), &main));
+            cases.push((format!("/breed/beagle/{route}"), &no_subs));
+            cases.push((format!("/breed/pembroke/{route}"), &no_subs));
+        }
+        for path in [
+            "nope/afghan",
+            "hound/nope",
+            "hound/afghan1",
+            "hound/a-b",
+            "beagle/afghan",
+        ] {
+            for route in ["images", "images/random", "images/random/2"] {
+                cases.push((format!("/breed/{path}/{route}"), &sub));
+            }
+        }
+
+        for (uri, expected) in cases {
+            let (status, cache, body) = call(&app, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(&body, expected, "{uri}");
+            let expected_cache = if uri.contains("/random") {
+                "no-store"
+            } else {
+                PUBLIC_CACHE
+            };
+            assert_eq!(cache, expected_cache, "{uri}");
+        }
+
+        let (status, cache, _) = call(&app, "/no/such/route").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(cache, "no-store");
+    }
+
+    /// The misspelt corgi path a deployed client uses must keep returning a
+    /// Pembroke image; see `random_corgi_pembroke_image_endpoint`.
+    #[tokio::test]
+    async fn corgi_pembroke_typo_returns_a_pembroke_image() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        let (status, cache, body) = call(&app, "/breed/corgi/pembroke/images/random").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache, "no-store");
+        assert_eq!(
+            body,
+            serde_json::json!({"message": image("pembroke/p1.jpg"), "status": "success"})
+        );
+    }
+
+    /// With no images loaded the single-pick routes return 500 with a message and
+    /// no code, and the list routes return empty results.
+    #[tokio::test]
+    async fn empty_manifest_gives_no_data_errors_and_empty_lists() {
+        let app = build_router(build_state(b""));
+
+        for (uri, message) in [
+            ("/breeds/image/random", "No images available"),
+            ("/breeds/list/random", "No breeds available"),
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            assert_eq!(
+                body,
+                serde_json::json!({"message": message, "status": "error"}),
+                "{uri}"
+            );
+        }
+
+        for (uri, message) in [
+            ("/breeds/list/all", serde_json::json!({})),
+            ("/breeds/list/all/random", serde_json::json!({})),
+            ("/breeds/list/all/random/3", serde_json::json!({})),
+            ("/breeds/list", serde_json::json!([])),
+            ("/breeds/list/random/3", serde_json::json!([])),
+            ("/breeds/image/random/3", serde_json::json!([])),
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(
+                body,
+                serde_json::json!({"message": message, "status": "success"}),
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            call(&app, "/breed/corgi/pembroke/images/random").await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// Image counts stop at MAX_RANDOM_IMAGES_PER_REQUEST however many are asked for.
+    #[tokio::test]
+    async fn random_image_counts_are_capped_at_the_maximum() {
+        let app = build_router(build_state(MANIFEST_BYTES));
+        for uri in [
+            "/breeds/image/random/5000",
+            "/breeds/image/random/99999999999999999999999",
+            "/breed/hound/images/random/5000",
+        ] {
+            let (status, _, body) = call(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let items = strings(&body["message"]);
+            if uri.starts_with("/breeds/image/random/9") {
+                // Too large for usize, so it counts as malformed: one image.
+                assert_eq!(items.len(), 1, "{uri}");
+            } else if uri.starts_with("/breed/hound") {
+                let hound_images = call(&app, "/breed/hound/images").await.2["message"]
+                    .as_array()
+                    .unwrap()
+                    .len();
+                assert_eq!(
+                    items.len(),
+                    hound_images.min(MAX_RANDOM_IMAGES_PER_REQUEST),
+                    "{uri}"
+                );
+            } else {
+                assert_eq!(items.len(), MAX_RANDOM_IMAGES_PER_REQUEST, "{uri}");
+            }
+            assert_distinct(&items, uri);
+        }
+    }
+
+    /// Taking some but not all of one breed's images picks distinct ones.
+    #[test]
+    fn sample_breed_images_takes_part_of_a_breed_without_repeats() {
+        let urls: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let breeds = vec![vec![0, 1, 2, 3, 4, 5]];
+        let mut rng = fastrand::Rng::with_seed(7);
+
+        for count in 2..6 {
+            let selected = sample_breed_images(&mut rng, &breeds, &urls, count);
+            assert_eq!(selected.len(), count);
+            assert_eq!(
+                selected.iter().collect::<BTreeSet<_>>().len(),
+                count,
+                "{selected:?}"
+            );
+        }
+    }
+
     /// Checks the status and response bodies returned by the not-found handlers.
     #[tokio::test]
     async fn not_found_helpers_return_expected_payloads() {

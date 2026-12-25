@@ -247,6 +247,7 @@ mod tests {
         stats.record(None, 404);
         stats.record(Some("/not-registered"), 500);
         stats.record(Some("/a"), 999);
+        stats.record(Some("/b/{x}"), 301);
 
         let endpoints = stats.endpoint_hits();
         assert_eq!(
@@ -254,8 +255,8 @@ mod tests {
             vec![
                 EndpointHits {
                     endpoint: "/b/{x}",
-                    hits: 3,
-                    statuses: BTreeMap::from([(200, 1), (404, 2)]),
+                    hits: 4,
+                    statuses: BTreeMap::from([(200, 1), (301, 1), (404, 2)]),
                 },
                 EndpointHits {
                     endpoint: "/a",
@@ -274,11 +275,11 @@ mod tests {
             (
                 StatusCounts {
                     status_2xx: 2,
-                    status_3xx: 0,
+                    status_3xx: 1,
                     status_4xx: 3,
                     status_5xx: 1
                 },
-                BTreeMap::from([(200, 2), (404, 3), (500, 1)])
+                BTreeMap::from([(200, 2), (301, 1), (404, 3), (500, 1)])
             )
         );
     }
@@ -313,6 +314,7 @@ mod tests {
     #[test]
     fn formats_for_people() {
         assert_eq!(human_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(human_duration(Duration::from_secs(240)), "4m0s");
         assert_eq!(human_duration(Duration::from_secs(3723)), "1h2m3s");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(20 * 1024 * 1024 + 300 * 1024), "20.3 MiB");
