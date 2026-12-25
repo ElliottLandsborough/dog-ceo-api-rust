@@ -1279,9 +1279,9 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Loads image and breed data, builds the router, and serves requests on the configured port.
-async fn run_server() {
-    let manifest_images = parse_manifest(MANIFEST_BYTES);
+/// Builds the app state (image URLs, breed lookups and cached responses) from a manifest.
+fn build_state(manifest: &'static [u8]) -> AppState {
+    let manifest_images = parse_manifest(manifest);
     let breeds = build_breed_map(&manifest_images);
     let breed_count = breeds.len();
     let main_breeds: Vec<String> = breeds.keys().cloned().collect();
@@ -1307,7 +1307,7 @@ async fn run_server() {
     println!("Loaded {} manifest entries", urls.len());
     println!("Loaded {breed_count} breeds");
 
-    let state = AppState {
+    AppState {
         requests: RequestStats::new(api_routes().into_iter().map(|(path, _)| path)),
         urls,
         breeds_lookup,
@@ -1317,9 +1317,12 @@ async fn run_server() {
         sub_breed_images,
         list_all_breeds_json,
         list_main_breeds_json,
-    };
+    }
+}
 
-    let app = build_router(state);
+/// Loads image and breed data, builds the router, and serves requests on the configured port.
+async fn run_server() {
+    let app = build_router(build_state(MANIFEST_BYTES));
 
     let port = match std::env::var("PORT") {
         Ok(value) => parse_port(&value).unwrap_or_else(|error| panic!("{error}")),
@@ -1645,6 +1648,123 @@ mod tests {
             parse_multiple_breeds_query(Some(&too_long)),
             Err("The query string exceeds the 32768-byte limit")
         );
+    }
+
+    /// Every breed route lowercases the breed and sub-breed, so any letter case
+    /// finds the same breed. Runs through the router against the real manifest.
+    #[tokio::test]
+    async fn breed_routes_ignore_letter_case() {
+        let app = build_router(build_state(MANIFEST_BYTES));
+        let get = |uri: &str| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            async move {
+                let response = app.oneshot(multi_breed_request(&uri)).await.unwrap();
+                (response.status(), response_json(response).await)
+            }
+        };
+        let is_hound_image =
+            |url: &serde_json::Value| url.as_str().unwrap().contains("/breeds/hound-");
+        let is_afghan_image =
+            |url: &serde_json::Value| url.as_str().unwrap().contains("/breeds/hound-afghan/");
+
+        for case in ["hound", "HOUND", "HoUnD"] {
+            let (status, body) = get(&format!("/breed/{case}/images")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert!(
+                body["message"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(is_hound_image)
+            );
+
+            let (status, body) = get(&format!("/breed/{case}/images/random")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert!(is_hound_image(&body["message"]), "{case}");
+
+            let (status, body) = get(&format!("/breed/{case}/images/random/2")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert!(
+                body["message"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(is_hound_image)
+            );
+
+            let (status, body) = get(&format!("/breed/{case}/list")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert!(
+                body["message"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"afghan".into())
+            );
+
+            let (status, _) = get(&format!("/breed/{case}/list/random")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            let (status, _) = get(&format!("/breed/{case}/list/random/2")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+
+            let (status, body) = get(&format!("/breeds/list/subbreeds?breeds={case}")).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert!(
+                body["message"]["hound"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"afghan".into())
+            );
+
+            // The info routes have no data, but a known breed in any case must give
+            // the "no info" error, not "breed not found".
+            let (status, body) = get(&format!("/breed/{case}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
+            assert_eq!(
+                body,
+                serde_json::to_value(breed_info_not_found().1.0).unwrap(),
+                "{case}"
+            );
+        }
+
+        for (breed, sub_breed) in [
+            ("hound", "AFGHAN"),
+            ("HOUND", "afghan"),
+            ("HoUnD", "AfGhAn"),
+        ] {
+            let base = format!("/breed/{breed}/{sub_breed}");
+            let (status, body) = get(&format!("{base}/images")).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            assert!(
+                body["message"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(is_afghan_image)
+            );
+
+            let (status, body) = get(&format!("{base}/images/random")).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            assert!(is_afghan_image(&body["message"]), "{base}");
+
+            let (status, body) = get(&format!("{base}/images/random/2")).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            assert!(
+                body["message"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(is_afghan_image)
+            );
+
+            let (status, body) = get(&base).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{base}");
+            assert_eq!(
+                body,
+                serde_json::to_value(breed_info_not_found().1.0).unwrap(),
+                "{base}"
+            );
+        }
     }
 
     #[tokio::test]
