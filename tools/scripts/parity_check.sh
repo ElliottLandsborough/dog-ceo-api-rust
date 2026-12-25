@@ -96,16 +96,16 @@ TESTS=$(cat <<'EOF'
 /breed/hound/afghan/images|shape_array
 /breed/hound/afghan/images/random|shape_string
 /breed/hound/afghan/images/random/3|shape_array
-/breed/hound|error_no_info
-/breed/hound/afghan|error_no_info
-/breed/notabreed|error_main_missing
+/breed/hound|error_not_found
+/breed/hound/afghan|error_not_found
+/breed/notabreed|error_not_found
 /breed/notabreed/images|error_main_missing
 /breed/notabreed/images/random|error_main_missing
 /breed/notabreed/images/random/3|error_main_missing
 /breed/notabreed/list|error_main_missing
 /breed/notabreed/list/random|error_main_missing
 /breed/notabreed/list/random/3|error_main_missing
-/breed/hound/notasub|error_sub_missing
+/breed/hound/notasub|error_not_found
 /breed/hound/notasub/images|error_sub_missing
 /breed/hound/notasub/images/random|error_sub_missing
 /breed/hound/notasub/images/random/3|error_sub_missing
@@ -181,8 +181,18 @@ error_map = {
     "error_main_missing": "Breed not found (main breed does not exist)",
     "error_sub_missing": "Breed not found (sub breed does not exist)",
     "error_no_sub_breeds": "Breed not found (no sub breeds exist for this main breed)",
-    "error_no_info": "Breed not found (No info file for this breed exists)",
 }
+
+# Paths with no route: the generic 404. The breed info routes (/breed/{breed}
+# and /breed/{breed}/{sub_breed}) were removed, so their paths land here. Only
+# the local payload is checked exactly; live need only answer 404 (checked
+# above), because live keeps the old info messages until the removal is
+# deployed, and an exact live check would block that deploy.
+if mode == "error_not_found":
+    expected = {"status": "error", "message": "Not found", "code": 404}
+    if local != expected:
+        fail(f"local error payload mismatch expected={expected} local={local}")
+    ok("generic 404 payload matched (live status only)")
 
 if mode in error_map:
     expected = {

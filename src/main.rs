@@ -988,45 +988,6 @@ async fn random_sub_breed_images_endpoint(
     }
 }
 
-/// Reports that breed metadata is unavailable after validating the requested breed.
-async fn breed_info_endpoint(
-    Path(breed): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    let Some(breed) = normalize_breed_segment(&breed) else {
-        return main_breed_not_found();
-    };
-
-    if state.breeds_lookup.contains_key(breed.as_ref()) {
-        return breed_info_not_found();
-    }
-
-    main_breed_not_found()
-}
-
-/// Validates a main-breed/sub-breed pair and reports that metadata is unavailable.
-async fn sub_breed_info_endpoint(
-    Path((breed, sub_breed)): Path<(String, String)>,
-    State(state): State<Arc<AppState>>,
-) -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    let Some(breed) = normalize_breed_segment(&breed) else {
-        return main_breed_not_found();
-    };
-    let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return sub_breed_not_found();
-    };
-
-    let Some(sub_breeds) = state.breeds_lookup.get(breed.as_ref()) else {
-        return main_breed_not_found();
-    };
-
-    if !sub_breeds.iter().any(|s| s == sub_breed.as_ref()) {
-        return sub_breed_not_found();
-    }
-
-    breed_info_not_found()
-}
-
 /// Converts a manifest path below `dog-api-images/` into its public Dog CEO image URL.
 fn to_public_url(path: &str) -> String {
     format!("https://images.dog.ceo/breeds/{path}")
@@ -1108,18 +1069,6 @@ fn no_sub_breeds() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
         Json(NotFoundWithCodeResponse {
             status: "error",
             message: "Breed not found (no sub breeds exist for this main breed)",
-            code: 404,
-        }),
-    )
-}
-
-/// Creates the standard 404 response when breed metadata is unavailable.
-fn breed_info_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(NotFoundWithCodeResponse {
-            status: "error",
-            message: "Breed not found (No info file for this breed exists)",
             code: 404,
         }),
     )
@@ -1256,8 +1205,6 @@ fn api_routes() -> Vec<AppRoute> {
             "/breed/{breed}/images/random/{count}",
             get(random_breed_images_endpoint),
         ),
-        ("/breed/{breed}/{sub_breed}", get(sub_breed_info_endpoint)),
-        ("/breed/{breed}", get(breed_info_endpoint)),
         ("/stats", get(stats_endpoint)),
     ]
 }
@@ -1715,16 +1662,6 @@ mod tests {
                     .unwrap()
                     .contains(&"afghan".into())
             );
-
-            // The info routes have no data, but a known breed in any case must give
-            // the "no info" error, not "breed not found".
-            let (status, body) = get(&format!("/breed/{case}")).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
-            assert_eq!(
-                body,
-                serde_json::to_value(breed_info_not_found().1.0).unwrap(),
-                "{case}"
-            );
         }
 
         for (breed, sub_breed) in [
@@ -1756,15 +1693,40 @@ mod tests {
                     .iter()
                     .all(is_afghan_image)
             );
+        }
+    }
 
-            let (status, body) = get(&base).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{base}");
+    /// `/breed/{breed}` and `/breed/{breed}/{sub_breed}` (breed info) were removed:
+    /// no breed ever had info. Those paths, and other two-segment typos, now get
+    /// the generic 404 and count as unmatched in `/stats`.
+    #[tokio::test]
+    async fn removed_breed_info_paths_get_the_generic_not_found() {
+        let app = build_router(build_state(MANIFEST_BYTES));
+        for uri in [
+            "/breed/hound",
+            "/breed/HOUND",
+            "/breed/hound/afghan",
+            "/breed/hound/notasub",
+            "/breed/hound/random",
+            "/breed/notabreed",
+        ] {
+            let response = app.clone().oneshot(multi_breed_request(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
             assert_eq!(
-                body,
-                serde_json::to_value(breed_info_not_found().1.0).unwrap(),
-                "{base}"
+                response_json(response).await,
+                serde_json::json!({"status": "error", "message": "Not found", "code": 404}),
+                "{uri}"
             );
         }
+
+        let response = app.oneshot(multi_breed_request("/stats")).await.unwrap();
+        let body = response_json(response).await;
+        let endpoints = body["message"]["endpoints"].as_array().unwrap();
+        assert!(
+            endpoints.iter().all(|e| e["endpoint"] != "/breed/{breed}"
+                && e["endpoint"] != "/breed/{breed}/{sub_breed}")
+        );
+        assert_eq!(endpoints.last().unwrap()["hits"], 6);
     }
 
     #[tokio::test]
@@ -2298,15 +2260,6 @@ mod tests {
             "Breed not found (no sub breeds exist for this main breed)"
         );
         assert_eq!(no_sub_body.code, 404);
-
-        let (info_status, Json(info_body)) = breed_info_not_found();
-        assert_eq!(info_status, StatusCode::NOT_FOUND);
-        assert_eq!(info_body.status, "error");
-        assert_eq!(
-            info_body.message,
-            "Breed not found (No info file for this breed exists)"
-        );
-        assert_eq!(info_body.code, 404);
 
         let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
         assert_eq!(fallback_status, StatusCode::NOT_FOUND);
