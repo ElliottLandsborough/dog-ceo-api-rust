@@ -1,17 +1,18 @@
 mod manifest;
+mod stats;
 
 use ahash::AHashMap;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Request, State},
+    extract::{MatchedPath, Path, Request, State},
     http::{
         HeaderValue, StatusCode,
         header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{MethodRouter, get},
 };
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -28,6 +29,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use manifest::{MAX_BREED_SEGMENT_LEN, parse_manifest_entry};
+use stats::{RequestStats, human_bytes, human_duration};
 
 // musl's built-in allocator is slow under multi-threaded load, and every request allocates.
 #[global_allocator]
@@ -107,6 +109,8 @@ struct AppState {
     sub_breed_images: FastMap<String, FastMap<String, Vec<UrlId>>>,
     list_all_breeds_json: Bytes,
     list_main_breeds_json: Bytes,
+    /// Per-endpoint hit counts for `/stats`, kept in memory only.
+    requests: RequestStats,
 }
 
 /// Resolves a breed name to its nonempty image-ID list in shared storage.
@@ -595,6 +599,105 @@ async fn random_all_breeds_count(
 /// Builds a JSON response around an already-serialized payload.
 fn cached_json_response(payload: &Bytes) -> Response {
     ([(CONTENT_TYPE, "application/json")], payload.clone()).into_response()
+}
+
+/// Counts each request against its matched route pattern, for `/stats`.
+async fn request_stats_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let route = req.extensions().get::<MatchedPath>().cloned();
+    let response = next.run(req).await;
+    state.requests.record(
+        route.as_ref().map(MatchedPath::as_str),
+        response.status().as_u16(),
+    );
+    response
+}
+
+#[derive(Serialize)]
+struct StatsResponse {
+    message: StatsMessage,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct StatsMessage {
+    version: &'static str,
+    process_started_at_unix: u64,
+    uptime_seconds: u64,
+    uptime_human: String,
+    /// Left out where the OS does not report it (anywhere but Linux).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<MemoryStats>,
+    data: DataStats,
+    requests: RequestTotals,
+    endpoints: Vec<stats::EndpointHits>,
+}
+
+#[derive(Serialize)]
+struct MemoryStats {
+    rss_bytes: u64,
+    rss_human: String,
+    peak_rss_bytes: u64,
+    peak_rss_human: String,
+}
+
+#[derive(Serialize)]
+struct DataStats {
+    images: usize,
+    main_breeds: usize,
+    sub_breeds: usize,
+}
+
+#[derive(Serialize)]
+struct RequestTotals {
+    total: u64,
+    per_second_avg: f64,
+    by_status: stats::StatusCounts,
+}
+
+/// Reports uptime, memory, loaded data and per-endpoint hit counts since startup.
+async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
+    let requests = &state.requests;
+    let uptime = requests.uptime();
+    let endpoints = requests.endpoint_hits();
+    let total: u64 = endpoints.iter().map(|e| e.hits).sum();
+    let memory = stats::process_memory().map(|m| MemoryStats {
+        rss_bytes: m.resident_bytes,
+        rss_human: human_bytes(m.resident_bytes),
+        peak_rss_bytes: m.peak_resident_bytes,
+        peak_rss_human: human_bytes(m.peak_resident_bytes),
+    });
+    let per_second_avg = if uptime.as_secs_f64() > 0.0 {
+        (total as f64 / uptime.as_secs_f64() * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    Json(StatsResponse {
+        message: StatsMessage {
+            version: env!("CARGO_PKG_VERSION"),
+            process_started_at_unix: requests.started_at_unix(),
+            uptime_seconds: uptime.as_secs(),
+            uptime_human: human_duration(uptime),
+            memory,
+            data: DataStats {
+                images: state.urls.len(),
+                main_breeds: state.main_breeds.len(),
+                sub_breeds: state.breeds_lookup.values().map(Vec::len).sum(),
+            },
+            requests: RequestTotals {
+                total,
+                per_second_avg,
+                by_status: requests.status_counts(),
+            },
+            endpoints,
+        },
+        status: "success",
+    })
+    .into_response()
 }
 
 /// Applies no-store caching to random routes and short public caching to breed data.
@@ -1101,6 +1204,78 @@ fn build_sub_breed_image_map(
     out
 }
 
+type AppRoute = (&'static str, MethodRouter<Arc<AppState>>);
+
+/// Every API route. `/stats` counts hits against these same paths, so a route
+/// added here is counted without further changes.
+fn api_routes() -> Vec<AppRoute> {
+    vec![
+        ("/breeds/list", get(list_main_breeds)),
+        ("/breeds/list/random", get(random_main_breed)),
+        ("/breeds/list/random/{count}", get(random_main_breeds)),
+        ("/breeds/list/all/random", get(random_all_breeds)),
+        (
+            "/breeds/list/all/random/{count}",
+            get(random_all_breeds_count),
+        ),
+        ("/breeds/list/subbreeds", get(list_multiple_sub_breeds)),
+        ("/breeds/image/random/{count}", get(random_images)),
+        ("/breeds/image/random", get(random_image)),
+        ("/breeds/list/all", get(list_all_breeds)),
+        ("/breed/{breed}/list", get(list_sub_breeds_endpoint)),
+        ("/breed/{breed}/list/random", get(random_sub_breed_endpoint)),
+        (
+            "/breed/{breed}/list/random/{count}",
+            get(random_sub_breeds_endpoint),
+        ),
+        (
+            "/breed/{breed}/{sub_breed}/images",
+            get(sub_breed_images_endpoint),
+        ),
+        (
+            "/breed/{breed}/{sub_breed}/images/random",
+            get(random_sub_breed_image_endpoint),
+        ),
+        (
+            "/breed/corgi/pembroke/images/random",
+            get(random_corgi_pembroke_image_endpoint),
+        ),
+        (
+            "/breed/{breed}/{sub_breed}/images/random/{count}",
+            get(random_sub_breed_images_endpoint),
+        ),
+        ("/breed/{breed}/images", get(breed_images_endpoint)),
+        (
+            "/breed/{breed}/images/random",
+            get(random_breed_image_endpoint),
+        ),
+        (
+            "/breed/{breed}/images/random/{count}",
+            get(random_breed_images_endpoint),
+        ),
+        ("/breed/{breed}/{sub_breed}", get(sub_breed_info_endpoint)),
+        ("/breed/{breed}", get(breed_info_endpoint)),
+        ("/stats", get(stats_endpoint)),
+    ]
+}
+
+/// Builds the router from `api_routes`, with the 404 fallback and middleware.
+fn build_router(state: AppState) -> Router {
+    let state = Arc::new(state);
+    api_routes()
+        .into_iter()
+        .fold(Router::new(), |router, (path, handler)| {
+            router.route(path, handler)
+        })
+        .fallback(not_found_fallback)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_stats_middleware,
+        ))
+        .layer(middleware::from_fn(cache_control_middleware))
+        .with_state(state)
+}
+
 /// Loads image and breed data, builds the router, and serves requests on the configured port.
 async fn run_server() {
     let manifest_images = parse_manifest(MANIFEST_BYTES);
@@ -1130,6 +1305,7 @@ async fn run_server() {
     println!("Loaded {breed_count} breeds");
 
     let state = AppState {
+        requests: RequestStats::new(api_routes().into_iter().map(|(path, _)| path)),
         urls,
         breeds_lookup,
         main_breeds,
@@ -1140,55 +1316,7 @@ async fn run_server() {
         list_main_breeds_json,
     };
 
-    let app = Router::new()
-        .route("/breeds/list", get(list_main_breeds))
-        .route("/breeds/list/random", get(random_main_breed))
-        .route("/breeds/list/random/{count}", get(random_main_breeds))
-        .route("/breeds/list/all/random", get(random_all_breeds))
-        .route(
-            "/breeds/list/all/random/{count}",
-            get(random_all_breeds_count),
-        )
-        .route("/breeds/list/subbreeds", get(list_multiple_sub_breeds))
-        .route("/breeds/image/random/{count}", get(random_images))
-        .route("/breeds/image/random", get(random_image))
-        .route("/breeds/list/all", get(list_all_breeds))
-        .route("/breed/{breed}/list", get(list_sub_breeds_endpoint))
-        .route("/breed/{breed}/list/random", get(random_sub_breed_endpoint))
-        .route(
-            "/breed/{breed}/list/random/{count}",
-            get(random_sub_breeds_endpoint),
-        )
-        .route(
-            "/breed/{breed}/{sub_breed}/images",
-            get(sub_breed_images_endpoint),
-        )
-        .route(
-            "/breed/{breed}/{sub_breed}/images/random",
-            get(random_sub_breed_image_endpoint),
-        )
-        .route(
-            "/breed/corgi/pembroke/images/random",
-            get(random_corgi_pembroke_image_endpoint),
-        )
-        .route(
-            "/breed/{breed}/{sub_breed}/images/random/{count}",
-            get(random_sub_breed_images_endpoint),
-        )
-        .route("/breed/{breed}/images", get(breed_images_endpoint))
-        .route(
-            "/breed/{breed}/images/random",
-            get(random_breed_image_endpoint),
-        )
-        .route(
-            "/breed/{breed}/images/random/{count}",
-            get(random_breed_images_endpoint),
-        )
-        .route("/breed/{breed}/{sub_breed}", get(sub_breed_info_endpoint))
-        .route("/breed/{breed}", get(breed_info_endpoint))
-        .fallback(not_found_fallback)
-        .layer(middleware::from_fn(cache_control_middleware))
-        .with_state(Arc::new(state));
+    let app = build_router(state);
 
     let port = match std::env::var("PORT") {
         Ok(value) => parse_port(&value).unwrap_or_else(|error| panic!("{error}")),
@@ -1338,6 +1466,7 @@ mod tests {
             sub_breed_images: FastMap::default(),
             list_all_breeds_json: Bytes::new(),
             list_main_breeds_json: Bytes::new(),
+            requests: RequestStats::new(api_routes().into_iter().map(|(path, _)| path)),
         })
     }
 
@@ -1512,6 +1641,54 @@ mod tests {
         assert_eq!(
             parse_multiple_breeds_query(Some(&too_long)),
             Err("The query string exceeds the 32768-byte limit")
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_counts_hits_by_route_pattern() {
+        let state = Arc::into_inner(multi_breed_test_state()).unwrap();
+        let app = build_router(state);
+        for uri in [
+            "/breed/bulldog/list",
+            "/breed/retriever/list",
+            "/breed/nope/list",
+            "/no/such/route",
+            "/stats",
+        ] {
+            app.clone().oneshot(multi_breed_request(uri)).await.unwrap();
+        }
+
+        let response = app.oneshot(multi_breed_request("/stats")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let body = response_json(response).await;
+        let message = &body["message"];
+        let hits = |endpoint: &str| {
+            message["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["endpoint"] == endpoint)
+                .unwrap()["hits"]
+                .as_u64()
+                .unwrap()
+        };
+
+        assert_eq!(body["status"], "success");
+        assert_eq!(hits("/breed/{breed}/list"), 3);
+        assert_eq!(hits(stats::UNMATCHED_ROUTE), 1);
+        // The request being answered is counted once it finishes.
+        assert_eq!(hits("/stats"), 1);
+        assert_eq!(hits("/breeds/image/random"), 0);
+        assert_eq!(message["requests"]["total"], 5);
+        assert_eq!(message["requests"]["by_status"]["2xx"], 3);
+        assert_eq!(message["requests"]["by_status"]["4xx"], 2);
+        assert_eq!(message["data"]["sub_breeds"], 4);
+        // The endpoint list is busiest first, with the unmatched bucket last.
+        assert_eq!(message["endpoints"][0]["endpoint"], "/breed/{breed}/list");
+        assert_eq!(
+            message["endpoints"].as_array().unwrap().last().unwrap()["endpoint"],
+            stats::UNMATCHED_ROUTE
         );
     }
 

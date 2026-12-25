@@ -43,6 +43,15 @@ Example response:
 }
 ```
 
+## Stats Endpoint
+
+`GET /stats` (`https://dog.ceo/api/stats`) reports the version, uptime,
+resident memory (Linux only), how many images and breeds are loaded, and hit
+counts since the process started. `endpoints` lists every route pattern (such
+as `/breed/{breed}/images`) with its hit count, busiest first. Requests that
+match no route are counted under `(unmatched)`. Counts are held in memory and
+reset on every restart or deploy.
+
 ## Dev Flow
 
 This is the local development loop for code and quick checks.
