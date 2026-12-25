@@ -146,6 +146,26 @@ The counters use a fixed 61-slot ring per count (see
 [src/stats.rs](src/stats.rs)), so memory does not grow with traffic, and like
 everything else here they start from zero when the process restarts.
 
+### Speed per route
+
+Each entry in `endpoints` that has hits also has `latency`: how long that route
+took to answer, from the request reaching the router to the response being
+ready (server work only, not the network). Times are counted in six wide
+buckets, fastest first: `under_1ms`, `1_to_5ms`, `5_to_25ms`, `25_to_100ms`,
+`100_to_500ms` and `500ms_and_over`.
+
+```json
+"latency": {
+  "median": "under_1ms",
+  "p95": "1_to_5ms",
+  "buckets": {"under_1ms": 9120, "1_to_5ms": 410, "5_to_25ms": 3, "25_to_100ms": 0, "100_to_500ms": 0, "500ms_and_over": 0}
+}
+```
+
+`median` and `p95` name the bucket that the middle response and the 95th
+percentile response fell in (nearest rank). Exact timings are never shown, so
+the page cannot be used to tell what the server did with a particular request.
+
 ## Health Report
 
 [HEALTH.md](HEALTH.md) records how the API was used and where its errors came

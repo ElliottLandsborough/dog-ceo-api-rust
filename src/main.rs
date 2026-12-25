@@ -636,7 +636,11 @@ async fn request_stats_middleware(
     let unmatched_reason = route
         .is_none()
         .then(|| stats::classify_unmatched(req.uri().path()));
+    // Times the routing and handler work, up to the response being ready;
+    // shown per route, in coarse buckets, under `latency` in /stats.
+    let started = std::time::Instant::now();
     let response = next.run(req).await;
+    let elapsed = started.elapsed();
     let status = response.status();
     let not_found = (status == StatusCode::NOT_FOUND)
         .then(|| {
@@ -651,6 +655,7 @@ async fn request_stats_middleware(
         route.as_ref().map(MatchedPath::as_str),
         status.as_u16(),
         not_found,
+        elapsed,
     );
     response
 }
@@ -2974,6 +2979,48 @@ mod tests {
                 assert!(recent[window].get(key).is_some(), "{window}.{key}");
             }
         }
+    }
+
+    /// `/stats` shows coarse latency for routes with hits, and none for the rest.
+    #[tokio::test]
+    async fn stats_show_latency_per_route() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        call(&app, "/breeds/list").await;
+        call(&app, "/breeds/list").await;
+        let (_, _, body) = call(&app, "/stats").await;
+        let endpoints = body["message"]["endpoints"].as_array().unwrap();
+        let find = |path: &str| {
+            endpoints
+                .iter()
+                .find(|e| e["endpoint"] == path)
+                .unwrap_or_else(|| panic!("{path} missing"))
+        };
+
+        let latency = &find("/breeds/list")["latency"];
+        let buckets = latency["buckets"].as_object().unwrap();
+        // serde_json::Value sorts keys, so only the set of labels can be checked
+        // here; the order is checked in stats.rs on the raw JSON.
+        let mut labels: Vec<&str> = buckets.keys().map(String::as_str).collect();
+        labels.sort_unstable();
+        assert_eq!(
+            labels,
+            [
+                "100_to_500ms",
+                "1_to_5ms",
+                "25_to_100ms",
+                "500ms_and_over",
+                "5_to_25ms",
+                "under_1ms"
+            ]
+        );
+        assert_eq!(
+            buckets.values().map(|v| v.as_u64().unwrap()).sum::<u64>(),
+            2
+        );
+        for key in ["median", "p95"] {
+            assert!(labels.contains(&latency[key].as_str().unwrap()), "{key}");
+        }
+        assert!(find("/breeds/list/random").get("latency").is_none());
     }
 
     /// Checks the status, body and attached reason of the breed 404 helpers.

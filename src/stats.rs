@@ -368,12 +368,109 @@ pub struct RecentTraffic {
     pub last_60_minutes: WindowTotals,
 }
 
+/// The latency buckets, as (label, upper bound in microseconds), fastest
+/// first. A response lands in the first bucket whose bound it is under.
+///
+/// The bounds are deliberately wide: they are enough to see whether a route is
+/// fast, slow or very slow, while exact timings, which could hint at what the
+/// server did with a request (a cache hit, say), are never published.
+const LATENCY_BUCKETS: [(&str, u64); 6] = [
+    ("under_1ms", 1_000),
+    ("1_to_5ms", 5_000),
+    ("5_to_25ms", 25_000),
+    ("25_to_100ms", 100_000),
+    ("100_to_500ms", 500_000),
+    ("500ms_and_over", u64::MAX),
+];
+
+/// Which [`LATENCY_BUCKETS`] slot `elapsed` belongs in.
+fn latency_bucket(elapsed: Duration) -> usize {
+    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    LATENCY_BUCKETS
+        .iter()
+        .position(|&(_, under)| micros < under)
+        .unwrap_or(LATENCY_BUCKETS.len() - 1)
+}
+
+/// How long one route took to answer, shown as `latency` in `/stats`.
+///
+/// Time is measured from when the request reaches the router to when the
+/// response is ready to send, so it covers the work the server did, not the
+/// network between the server and the client.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Latency {
+    /// The bucket holding the middle response: half answered in this bucket
+    /// or a faster one.
+    pub median: &'static str,
+    /// The bucket holding the 95th percentile: 95% answered in this bucket or
+    /// a faster one.
+    pub p95: &'static str,
+    /// Responses per bucket, fastest first.
+    pub buckets: LatencyBuckets,
+}
+
+/// Responses per latency bucket. A struct, not a map, so the buckets appear
+/// fastest first in the JSON rather than sorted as text.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LatencyBuckets {
+    pub under_1ms: u64,
+    #[serde(rename = "1_to_5ms")]
+    pub from_1_to_5ms: u64,
+    #[serde(rename = "5_to_25ms")]
+    pub from_5_to_25ms: u64,
+    #[serde(rename = "25_to_100ms")]
+    pub from_25_to_100ms: u64,
+    #[serde(rename = "100_to_500ms")]
+    pub from_100_to_500ms: u64,
+    #[serde(rename = "500ms_and_over")]
+    pub from_500ms: u64,
+}
+
+impl Latency {
+    /// Summarises bucket counts in [`LATENCY_BUCKETS`] order, or `None` if
+    /// there are none.
+    fn from_counts(counts: [u64; LATENCY_BUCKETS.len()]) -> Option<Self> {
+        let total: u64 = counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        // The bucket holding the response ranked `percent`% of the way
+        // through, counting from the fastest (nearest-rank percentile).
+        let percentile = |percent: u64| {
+            let rank = (total * percent).div_ceil(100).max(1);
+            let mut seen = 0;
+            for (&(label, _), &count) in LATENCY_BUCKETS.iter().zip(&counts) {
+                seen += count;
+                if seen >= rank {
+                    return label;
+                }
+            }
+            LATENCY_BUCKETS[LATENCY_BUCKETS.len() - 1].0
+        };
+        let [a, b, c, d, e, f] = counts;
+        Some(Self {
+            median: percentile(50),
+            p95: percentile(95),
+            buckets: LatencyBuckets {
+                under_1ms: a,
+                from_1_to_5ms: b,
+                from_5_to_25ms: c,
+                from_25_to_100ms: d,
+                from_100_to_500ms: e,
+                from_500ms: f,
+            },
+        })
+    }
+}
+
 /// Hits for one route, by exact status code and by why it was a 404.
 struct RouteCounter {
     by_status: Box<[AtomicU64]>,
     other_status: AtomicU64,
     /// One counter per [`NotFoundReason`], in [`NotFoundReason::ALL`] order.
     not_found_reasons: [AtomicU64; NotFoundReason::ALL.len()],
+    /// Responses per [`LATENCY_BUCKETS`] slot.
+    latency: [AtomicU64; LATENCY_BUCKETS.len()],
 }
 
 impl RouteCounter {
@@ -382,10 +479,12 @@ impl RouteCounter {
             by_status: (0..STATUS_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             other_status: AtomicU64::new(0),
             not_found_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
-    fn record(&self, status: u16, not_found: Option<NotFoundReason>) {
+    fn record(&self, status: u16, not_found: Option<NotFoundReason>, elapsed: Duration) {
+        self.latency[latency_bucket(elapsed)].fetch_add(1, Ordering::Relaxed);
         let counter = match status {
             FIRST_STATUS..=LAST_STATUS => &self.by_status[usize::from(status - FIRST_STATUS)],
             _ => &self.other_status,
@@ -418,6 +517,11 @@ impl RouteCounter {
             hits,
             statuses,
             not_found_reasons,
+            latency: Latency::from_counts(
+                self.latency
+                    .each_ref()
+                    .map(|count| count.load(Ordering::Relaxed)),
+            ),
         }
     }
 }
@@ -464,12 +568,18 @@ impl RequestStats {
 
     /// Records one request. `route` is the matched route pattern, or `None`
     /// when no route matched. `not_found` is why it was a 404, when known.
-    pub fn record(&self, route: Option<&str>, status: u16, not_found: Option<NotFoundReason>) {
+    pub fn record(
+        &self,
+        route: Option<&str>,
+        status: u16,
+        not_found: Option<NotFoundReason>,
+        elapsed: Duration,
+    ) {
         self.recent.record(unix_minute_now(), status);
         route
             .and_then(|path| self.index.get(path))
             .map_or(&self.unmatched, |&i| &self.routes[i].1)
-            .record(status, not_found);
+            .record(status, not_found, elapsed);
     }
 
     pub fn uptime(&self) -> Duration {
@@ -526,6 +636,9 @@ pub struct EndpointHits {
     /// 404s by [`NotFoundReason`] label; left out when there are none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub not_found_reasons: BTreeMap<&'static str, u64>,
+    /// How long responses took; left out when there are no hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency: Option<Latency>,
 }
 
 /// All 404s, and why they happened, across endpoints.
@@ -658,16 +771,24 @@ mod tests {
     #[test]
     fn counts_hits_by_route_and_exact_status() {
         let stats = RequestStats::new(["/a", "/b/{x}"]);
-        stats.record(Some("/b/{x}"), 200, None);
-        stats.record(Some("/b/{x}"), 404, None);
-        stats.record(Some("/b/{x}"), 404, None);
-        stats.record(Some("/a"), 200, None);
-        stats.record(None, 404, None);
-        stats.record(Some("/not-registered"), 500, None);
-        stats.record(Some("/a"), 999, None);
-        stats.record(Some("/b/{x}"), 301, None);
+        stats.record(Some("/b/{x}"), 200, None, Duration::ZERO);
+        stats.record(Some("/b/{x}"), 404, None, Duration::ZERO);
+        stats.record(Some("/b/{x}"), 404, None, Duration::ZERO);
+        stats.record(Some("/a"), 200, None, Duration::ZERO);
+        stats.record(None, 404, None, Duration::ZERO);
+        stats.record(Some("/not-registered"), 500, None, Duration::ZERO);
+        stats.record(Some("/a"), 999, None, Duration::ZERO);
+        stats.record(Some("/b/{x}"), 301, None, Duration::ZERO);
 
-        let endpoints = stats.endpoint_hits();
+        // Latency has its own tests; leave it out here.
+        let endpoints: Vec<EndpointHits> = stats
+            .endpoint_hits()
+            .into_iter()
+            .map(|hits| EndpointHits {
+                latency: None,
+                ..hits
+            })
+            .collect();
         assert_eq!(
             endpoints,
             vec![
@@ -676,18 +797,21 @@ mod tests {
                     hits: 4,
                     statuses: BTreeMap::from([(200, 1), (301, 1), (404, 2)]),
                     not_found_reasons: BTreeMap::new(),
+                    latency: None,
                 },
                 EndpointHits {
                     endpoint: "/a",
                     hits: 2,
                     statuses: BTreeMap::from([(200, 1)]),
                     not_found_reasons: BTreeMap::new(),
+                    latency: None,
                 },
                 EndpointHits {
                     endpoint: UNMATCHED_ROUTE,
                     hits: 2,
                     statuses: BTreeMap::from([(404, 1), (500, 1)]),
                     not_found_reasons: BTreeMap::new(),
+                    latency: None,
                 },
             ]
         );
@@ -712,6 +836,7 @@ mod tests {
             hits: 2,
             statuses: BTreeMap::from([(200, 1), (404, 1)]),
             not_found_reasons: BTreeMap::new(),
+            latency: None,
         };
         assert_eq!(
             serde_json::to_string(&hits).unwrap(),
@@ -752,13 +877,33 @@ mod tests {
     fn counts_not_found_reasons_per_route_and_in_total() {
         let stats = RequestStats::new(["/breed/{breed}/images"]);
         let route = Some("/breed/{breed}/images");
-        stats.record(route, 404, Some(NotFoundReason::MainBreedUnknown));
-        stats.record(route, 404, Some(NotFoundReason::MainBreedUnknown));
-        stats.record(route, 404, Some(NotFoundReason::MainBreedInvalid));
-        stats.record(route, 200, None);
-        stats.record(None, 404, Some(NotFoundReason::ScannerProbe));
+        stats.record(
+            route,
+            404,
+            Some(NotFoundReason::MainBreedUnknown),
+            Duration::ZERO,
+        );
+        stats.record(
+            route,
+            404,
+            Some(NotFoundReason::MainBreedUnknown),
+            Duration::ZERO,
+        );
+        stats.record(
+            route,
+            404,
+            Some(NotFoundReason::MainBreedInvalid),
+            Duration::ZERO,
+        );
+        stats.record(route, 200, None, Duration::ZERO);
+        stats.record(
+            None,
+            404,
+            Some(NotFoundReason::ScannerProbe),
+            Duration::ZERO,
+        );
         // A 404 with no known reason still counts in the total.
-        stats.record(None, 404, None);
+        stats.record(None, 404, None, Duration::ZERO);
 
         let endpoints = stats.endpoint_hits();
         assert_eq!(
@@ -926,12 +1071,84 @@ mod tests {
     #[test]
     fn recording_a_request_counts_it_in_the_current_minute() {
         let stats = RequestStats::new(["/a"]);
-        stats.record(Some("/a"), 200, None);
-        stats.record(None, 404, None);
+        stats.record(Some("/a"), 200, None, Duration::ZERO);
+        stats.record(None, 404, None, Duration::ZERO);
         let recent = stats.recent_traffic();
         // Recording and reading may straddle a minute boundary.
         let counted =
             recent.current_minute.requests + recent.per_minute.last().map_or(0, |m| m.requests);
         assert_eq!(counted, 2);
+    }
+
+    #[test]
+    fn latency_buckets_have_the_right_edges() {
+        let ms = Duration::from_millis;
+        assert_eq!(latency_bucket(Duration::ZERO), 0);
+        assert_eq!(latency_bucket(Duration::from_micros(999)), 0);
+        assert_eq!(latency_bucket(ms(1)), 1);
+        assert_eq!(latency_bucket(ms(5)), 2);
+        assert_eq!(latency_bucket(ms(24)), 2);
+        assert_eq!(latency_bucket(ms(25)), 3);
+        assert_eq!(latency_bucket(ms(100)), 4);
+        assert_eq!(latency_bucket(ms(500)), 5);
+        assert_eq!(latency_bucket(Duration::from_secs(u64::MAX)), 5);
+    }
+
+    #[test]
+    fn latency_reports_median_and_p95_buckets_per_route() {
+        let stats = RequestStats::new(["/a", "/b"]);
+        // /a: 90 fast responses, 6 in 5-25ms and 4 very slow ones. The 50th
+        // is fast; the 95th falls in 5-25ms.
+        for _ in 0..90 {
+            stats.record(Some("/a"), 200, None, Duration::from_micros(300));
+        }
+        for _ in 0..6 {
+            stats.record(Some("/a"), 200, None, Duration::from_millis(10));
+        }
+        for _ in 0..4 {
+            stats.record(Some("/a"), 200, None, Duration::from_secs(2));
+        }
+
+        let endpoints = stats.endpoint_hits();
+        let a = endpoints.iter().find(|e| e.endpoint == "/a").unwrap();
+        assert_eq!(
+            a.latency,
+            Some(Latency {
+                median: "under_1ms",
+                p95: "5_to_25ms",
+                buckets: LatencyBuckets {
+                    under_1ms: 90,
+                    from_1_to_5ms: 0,
+                    from_5_to_25ms: 6,
+                    from_25_to_100ms: 0,
+                    from_100_to_500ms: 0,
+                    from_500ms: 4,
+                },
+            })
+        );
+        // No hits, no latency.
+        let b = endpoints.iter().find(|e| e.endpoint == "/b").unwrap();
+        assert_eq!(b.latency, None);
+        assert!(!serde_json::to_string(b).unwrap().contains("latency"));
+    }
+
+    #[test]
+    fn latency_percentiles_use_the_nearest_rank() {
+        // One response: it is both the median and the p95.
+        let one = Latency::from_counts([0, 0, 0, 1, 0, 0]).unwrap();
+        assert_eq!((one.median, one.p95), ("25_to_100ms", "25_to_100ms"));
+        // Two responses: the median is the first, the p95 the second.
+        let two = Latency::from_counts([1, 0, 0, 0, 0, 1]).unwrap();
+        assert_eq!((two.median, two.p95), ("under_1ms", "500ms_and_over"));
+        assert_eq!(Latency::from_counts([0; 6]), None);
+    }
+
+    #[test]
+    fn latency_buckets_serialize_fastest_first() {
+        let latency = Latency::from_counts([1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(
+            serde_json::to_string(&latency.buckets).unwrap(),
+            r#"{"under_1ms":1,"1_to_5ms":2,"5_to_25ms":3,"25_to_100ms":4,"100_to_500ms":5,"500ms_and_over":6}"#
+        );
     }
 }
