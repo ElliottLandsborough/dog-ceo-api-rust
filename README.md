@@ -54,6 +54,15 @@ across endpoints. Requests that match no route are counted under
 `(unmatched)`. Counts are held in memory and
 reset on every restart or deploy.
 
+## Health Report
+
+[HEALTH.md](HEALTH.md) records how the API was used and where its errors came
+from over nine days of nginx logs (16 to 25 December 2026): requests per day,
+status codes, hits and 404s per endpoint, the clients and bots behind the
+biggest error counts, missing breed names, server errors and security probes.
+It is a snapshot to compare later reports against. The scripts that produced
+it are in [tools/log-analysis/](tools/log-analysis/).
+
 ## Dev Flow
 
 This is the local development loop for code and quick checks.
