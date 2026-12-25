@@ -85,9 +85,14 @@ make headers
 The API and image server send `X-Content-Type-Options: nosniff` on their
 responses, including errors.
 
-This check runs automatically as the first step of `make deploy-to-production`
-and stops the deployment if the live endpoints do not return the required
-headers.
+The checks are grouped into two targets, which CI runs on every push and
+`make deploy-to-production` runs again before deploying:
+```bash
+make checks-code   # cargo check and cargo test
+make checks-live   # make headers, make parity-start, make compare-subbreed-outputs
+```
+Add a new check to one of these (or to the scripts they run) and it runs in
+both places.
 
 2. Run the app locally (non-containerized).
 ```bash
@@ -99,14 +104,20 @@ make run
 make parity
 make parity-start
 ```
+These compare every route with the live API: status codes, response shapes,
+exact error messages, and the `Content-Type`, `Cache-Control` and
+`X-Content-Type-Options` headers. For image routes they also fetch one returned
+image URL to check it exists on the image server.
 
 4. Build runtime container locally for inspection/testing.
 ```bash
 make build-runtime-image
 ```
-This also refreshes the ignored local `manifest.nul` from the prepared image
-set used to build the runtime container, keeping local tests aligned with the
-deployment image set.
+This also refreshes `manifest.nul` from the prepared image set used to build
+the runtime container, keeping local tests aligned with the deployment image
+set. If that changes the file, commit and push it so CI tests it;
+`make deploy-to-production` stops if the refreshed manifest differs from the
+committed one.
 
 5. Optional local static image build and local logs.
 ```bash
@@ -135,15 +146,22 @@ docker login https://lhr.vultrcr.com/dogceo -u <username> -p <token>
 make push-prepared-images
 ```
 
-4. Deploy runtime app to remote host.
+4. Deploy runtime app to remote host, once CI has passed on the commit.
 ```bash
 make deploy-to-production
 ```
 
-Production deployment first compares sub-breed output and parity with the live
-API, verifies the live JSON and image response headers, and runs the Rust tests.
-Only then does it build the `linux/amd64` image for x86-64-v3, save it to a tar
-file and run [scripts/deploy.sh](scripts/deploy.sh), which:
+Production deployment first runs `make pre-deploy`:
+
+1. `require-clean-and-pushed`: stops if there are uncommitted or untracked
+   files, or if `HEAD` is not exactly the commit on its upstream branch, so the
+   deployed code is the code CI ran on.
+2. `checks-code` and `checks-live`: the same checks CI runs.
+
+Then it builds the `linux/amd64` image for x86-64-v3 and saves it to a tar file.
+If building refreshed `manifest.nul` to something other than the committed
+version, it stops there (see step 4 of the dev flow). Otherwise it runs
+[scripts/deploy.sh](scripts/deploy.sh), which:
 
 1. Copies the image to `~/dog-ceo-api-rust` on the server.
 2. Loads it into Podman and writes `~/.config/containers/systemd/dog-ceo-api-rust.container`.
@@ -155,8 +173,20 @@ file and run [scripts/deploy.sh](scripts/deploy.sh), which:
 3. Restarts the service with the new image.
 4. Removes the previous image, which loading the new one leaves without a name.
 
-Finally it checks https://dog.ceo/api answers, retrying for about 30 seconds
-while the container starts (`make verify-remote` runs that check alone).
+Finally it runs `make verify-remote`, which checks the live API with
+[tools/scripts/verify_production.sh](tools/scripts/verify_production.sh) and
+`make headers`, retrying for about 30 seconds while the container starts:
+
+- `/api/stats` shows a process started in the last 15 minutes, so the new
+  container is the one answering.
+- The API loaded as many images as the local `manifest.nul` lists.
+- Every route answers with the expected status and shape, including the main
+  error messages.
+- `HEAD` answers 200, `OPTIONS` 204 and `POST` 405.
+- A returned image URL exists, and the public JSON and image headers are right.
+
+`make verify-remote` can be run on its own after a deploy; long after one, use
+`MAX_AGE_SECONDS= make verify-remote` to skip the process age check.
 
 The container runs read-only as a non-root user, with a 64 MB `/tmp`. On the
 server, `systemctl --user status dog-ceo-api-rust` shows the service.

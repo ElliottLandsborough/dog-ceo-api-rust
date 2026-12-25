@@ -24,11 +24,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: make check
-        run: make check
-
-      - name: make test
-        run: make test
+      # The same target make pre-deploy runs before a deploy.
+      - name: make checks-code
+        run: make checks-code
 
   # Measures test coverage and sends it to Codecov for the README badge.
   coverage:
@@ -80,17 +78,12 @@ jobs:
       - name: make build-release
         run: make build-release
 
-      - name: make headers
-        run: make headers
-
-      - name: make parity-start
-        run: make parity-start
-
-      # On pull requests a difference from prod is often the point of the change,
-      # so it is shown in the log but does not fail the run. On main it does.
-      - name: make compare-subbreed-outputs
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
-        run: make compare-subbreed-outputs
+      # The same target make pre-deploy runs before a deploy: headers, parity
+      # and the sub-breed comparison. On pull requests a sub-breed difference
+      # from prod is often the point of the change, so LIVE_DIFF_OK shows it in
+      # the log without failing the run. On main it fails, as before a deploy.
+      - name: make checks-live
+        run: make checks-live LIVE_DIFF_OK=${{ github.event_name == 'pull_request' && '1' || '0' }}
 
       - name: Upload local server log
         if: failure()

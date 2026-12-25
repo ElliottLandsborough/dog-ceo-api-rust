@@ -41,7 +41,8 @@ BREED_CHECK_ARGS ?=
 .PHONY: help check test coverage headers build build-release run run-prod parity parity-start clean \
 	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader deploy-to-r2 require-r2-config save-static-image save-runtime-image \
 	run-remote-static stop-remote-static run-remote-images deploy-to-production verify-remote delete-local-tars remote-logs remote-logs-static remote-logs-images \
-	compare-subbreed-outputs breed-check-setup breed-check
+	compare-subbreed-outputs breed-check-setup breed-check \
+	checks-code checks-live pre-deploy require-clean-and-pushed require-manifest-unchanged
 
 help:
 	@echo "Available targets:"
@@ -56,6 +57,9 @@ help:
 	@echo "  make parity        - run parity checks against an already running local server"
 	@echo "  make parity-start  - start local server, run parity checks, then stop server"
 	@echo "  make compare-subbreed-outputs - start local server and diff sub-breed edge cases against prod"
+	@echo "  make checks-code   - check and test the code (CI runs this)"
+	@echo "  make checks-live   - headers, parity and sub-breed comparison against prod (CI runs this)"
+	@echo "  make pre-deploy    - clean-and-pushed check, then checks-code and checks-live"
 	@echo "  make clean         - cargo clean"
 	@echo "  make fetch-images        - one-time clone of dog-api-images into $(TEMPIMAGES_DIR)"
 	@echo "  make refresh-images      - update existing $(TEMPIMAGES_DIR) with latest upstream"
@@ -71,8 +75,8 @@ help:
 	@echo "  make save-image            - save both runtime and images images to tar files"
 	@echo "  make run-remote-static     - run static files container published on host port $(IMAGES_HOST_PORT)"
 	@echo "  make run-remote-images     - alias for run-remote-static"
-	@echo "  make deploy-to-production  - check, test, build and run the API on $(DEPLOY_HOST), port $(DEPLOY_PORT)"
-	@echo "  make verify-remote         - check the API answers at $(PUBLIC_URL)/api"
+	@echo "  make deploy-to-production  - pre-deploy, build, run the API on $(DEPLOY_HOST) port $(DEPLOY_PORT), then verify-remote"
+	@echo "  make verify-remote         - check the deployed API at $(PUBLIC_URL)/api (new process, routes, headers)"
 	@echo "  make remote-logs           - tail API logs from the remote host"
 	@echo "  make remote-logs-static    - tail static files logs from the remote host"
 	@echo "  make remote-logs-images    - alias for remote-logs-static"
@@ -222,9 +226,46 @@ stop-remote-static:
 
 run-remote-images: run-remote-static
 
-# Checks the code against the live API and tests it, then builds the image and
-# hands it to scripts/deploy.sh, which runs it on the server as a systemd service.
-deploy-to-production: compare-subbreed-outputs parity-start headers test save-runtime-image
+# The checks. CI runs checks-code and checks-live (in parallel jobs), and
+# pre-deploy runs both, so a check added to either runs in both places.
+checks-code: check test
+
+checks-live: headers parity-start compare-subbreed-outputs
+
+# Everything that must pass before a deploy: the code being deployed is
+# committed and pushed (so CI has run on exactly this commit), then the same
+# checks CI runs.
+pre-deploy: require-clean-and-pushed checks-code checks-live
+
+require-clean-and-pushed:
+	@if [[ -n "$$(git status --porcelain)" ]]; then \
+		echo "Uncommitted changes; commit and push them (and let CI pass) before deploying:"; \
+		git status --short; \
+		exit 1; \
+	fi
+	@git fetch --quiet origin
+	@upstream=$$(git rev-parse --abbrev-ref --symbolic-full-name @{u} 2>/dev/null) || { \
+		echo "Branch $$(git branch --show-current) has no upstream; push it before deploying"; \
+		exit 1; \
+	}; \
+	if [[ "$$(git rev-parse HEAD)" != "$$(git rev-parse @{u})" ]]; then \
+		echo "HEAD ($$(git rev-parse --short HEAD)) differs from $$upstream ($$(git rev-parse --short @{u})); push or pull before deploying"; \
+		exit 1; \
+	fi; \
+	echo "Working tree is clean and HEAD is pushed to $$upstream"
+
+# build-runtime-image refreshes manifest.nul from the prepared image set. If
+# that changed it, the image holds a manifest CI never tested, so stop before
+# deploying it.
+require-manifest-unchanged:
+	@if ! git diff --quiet -- manifest.nul; then \
+		echo "The prepared image set changed manifest.nul. Commit and push it, let CI pass, then deploy again."; \
+		exit 1; \
+	fi
+
+# Runs the pre-deploy checks, builds the image and hands it to scripts/deploy.sh,
+# which runs it on the server as a systemd service, then checks the result.
+deploy-to-production: pre-deploy save-runtime-image require-manifest-unchanged
 	scripts/deploy.sh \
 		--host $(DEPLOY_HOST) \
 		--port $(DEPLOY_PORT) \
@@ -232,10 +273,14 @@ deploy-to-production: compare-subbreed-outputs parity-start headers test save-ru
 	rm -f $(RUNTIME_IMAGE_TAR)
 	$(MAKE) verify-remote
 
-# Retries for up to about 30 seconds while the new container starts.
+# Checks the deployed API: the new process is answering (started in the last
+# 15 minutes), it loaded the local manifest's images, every route and method
+# answers as expected, and the public headers are right. Retries for about 30
+# seconds while the new container starts. Long after a deploy, run it with
+# MAX_AGE_SECONDS= to skip the process age check.
 verify-remote:
-	curl -fsS -o /dev/null --retry 10 --retry-delay 3 --retry-all-errors $(PUBLIC_URL)/api/breeds/list/all
-	@echo "$(PUBLIC_URL)/api is up"
+	./tools/scripts/verify_production.sh $(PUBLIC_URL)
+	./tools/scripts/check_public_headers.sh
 
 remote-logs:
 	ssh $(DEPLOY_HOST) podman logs -f dog_ceo_api_rust
@@ -248,5 +293,15 @@ remote-logs-images: remote-logs-static
 LOCAL  ?= http://localhost:3000
 REMOTE ?= https://dog.ceo
 
+# With LIVE_DIFF_OK=1 (CI sets it on pull requests, where a difference from
+# prod is often the point of the change) differences are shown but do not fail.
+# An unreachable server (exit 2) always fails.
+LIVE_DIFF_OK ?= 0
+
 compare-subbreed-outputs: ## Compare the local server with prod
-	@bash ./tools/scripts/compare_subbreeds_local_remote.sh $(LOCAL) $(REMOTE)
+	@status=0; bash ./tools/scripts/compare_subbreeds_local_remote.sh $(LOCAL) $(REMOTE) || status=$$?; \
+	if [[ $$status -eq 1 && "$(LIVE_DIFF_OK)" == "1" ]]; then \
+		echo "Differences from prod allowed (LIVE_DIFF_OK=1)"; \
+		exit 0; \
+	fi; \
+	exit $$status
