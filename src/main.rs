@@ -3,7 +3,7 @@ mod stats;
 
 use ahash::AHashMap;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{MatchedPath, Path, Request, State},
     http::{
@@ -29,7 +29,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use manifest::{MAX_BREED_SEGMENT_LEN, parse_manifest_entry};
-use stats::{RequestStats, human_bytes, human_duration};
+use stats::{NotFoundReason, RequestStats, human_bytes, human_duration};
 
 // musl's built-in allocator is slow under multi-threaded load, and every request allocates.
 #[global_allocator]
@@ -317,7 +317,7 @@ async fn list_multiple_sub_breeds(
             status: "success",
         })
         .into_response(),
-        Err(error) => error.into_response(),
+        Err(error) => error,
     }
 }
 
@@ -400,7 +400,7 @@ fn trim_breed_value(value: Vec<u8>) -> Vec<u8> {
 fn collect_sub_breeds<'a>(
     breeds_lookup: &'a FastMap<String, Vec<String>>,
     breeds: &[Vec<u8>],
-) -> Result<BTreeMap<String, &'a [String]>, MultiBreedError> {
+) -> Result<BTreeMap<String, &'a [String]>, Response> {
     let mut message = BTreeMap::new();
 
     for breed in breeds {
@@ -408,17 +408,15 @@ fn collect_sub_breeds<'a>(
             .ok()
             .and_then(normalize_breed_segment)
         else {
-            return Err(multi_breed_error(
-                StatusCode::NOT_FOUND,
-                INVALID_MULTI_BREED_MESSAGE.to_string(),
-                Some(sanitize_invalid_breed(breed)),
+            return Err(invalid_breed_in_list(
+                breed,
+                NotFoundReason::MainBreedInvalid,
             ));
         };
         let Some(sub_breeds) = breeds_lookup.get(normalized.as_ref()) else {
-            return Err(multi_breed_error(
-                StatusCode::NOT_FOUND,
-                INVALID_MULTI_BREED_MESSAGE.to_string(),
-                Some(sanitize_invalid_breed(breed)),
+            return Err(invalid_breed_in_list(
+                breed,
+                NotFoundReason::MainBreedUnknown,
             ));
         };
 
@@ -430,6 +428,17 @@ fn collect_sub_breeds<'a>(
 
 /// A multi-breed query error: its HTTP status and JSON body.
 type MultiBreedError = (StatusCode, Json<MultiBreedErrorResponse>);
+
+/// The 404 for a breed in `?breeds=` that is invalid or does not exist, with
+/// the reason attached for `/stats` (as [`BreedNotFound`] does).
+fn invalid_breed_in_list(breed: &[u8], reason: NotFoundReason) -> Response {
+    let error = multi_breed_error(
+        StatusCode::NOT_FOUND,
+        INVALID_MULTI_BREED_MESSAGE.to_string(),
+        Some(sanitize_invalid_breed(breed)),
+    );
+    (Extension(reason), error).into_response()
+}
 
 /// Creates the JSON error response for a multi-breed query.
 fn multi_breed_error(
@@ -602,16 +611,36 @@ fn cached_json_response(payload: &Bytes) -> Response {
 }
 
 /// Counts each request against its matched route pattern, for `/stats`.
+///
+/// A 404 is also counted by why it happened: breed routes attach a
+/// [`NotFoundReason`] to their response (see [`BreedNotFound`]), and a request
+/// that matched no route is classified from the shape of its path. Only the
+/// reason is kept, never the path.
 async fn request_stats_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
     let route = req.extensions().get::<MatchedPath>().cloned();
+    // Classified now, while the path is still at hand; `req` moves below.
+    let unmatched_reason = route
+        .is_none()
+        .then(|| stats::classify_unmatched(req.uri().path()));
     let response = next.run(req).await;
+    let status = response.status();
+    let not_found = (status == StatusCode::NOT_FOUND)
+        .then(|| {
+            response
+                .extensions()
+                .get::<NotFoundReason>()
+                .copied()
+                .or(unmatched_reason)
+        })
+        .flatten();
     state.requests.record(
         route.as_ref().map(MatchedPath::as_str),
-        response.status().as_u16(),
+        status.as_u16(),
+        not_found,
     );
     response
 }
@@ -633,6 +662,7 @@ struct StatsMessage {
     memory: Option<MemoryStats>,
     data: DataStats,
     requests: RequestTotals,
+    not_found: stats::NotFoundTotals,
     endpoints: Vec<stats::EndpointHits>,
 }
 
@@ -666,6 +696,7 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
     let endpoints = requests.endpoint_hits();
     let total: u64 = endpoints.iter().map(|e| e.hits).sum();
     let (by_status, by_code) = stats::StatusCounts::from_endpoints(&endpoints);
+    let not_found = stats::NotFoundTotals::from_endpoints(&endpoints);
     let memory = stats::process_memory().map(|m| MemoryStats {
         rss_bytes: m.resident_bytes,
         rss_human: human_bytes(m.resident_bytes),
@@ -696,6 +727,7 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
                 by_status,
                 by_code,
             },
+            not_found,
             endpoints,
         },
         status: "success",
@@ -734,9 +766,9 @@ async fn cache_control_middleware(req: Request, next: Next) -> Response {
 async fn breed_images_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
 
     match get_breed_images(&state, breed.as_ref()) {
@@ -745,7 +777,7 @@ async fn breed_images_endpoint(
             status: "success",
         })
         .into_response()),
-        _ => Err(main_breed_not_found()),
+        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -753,9 +785,9 @@ async fn breed_images_endpoint(
 async fn random_breed_image_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
 
     match get_breed_images(&state, breed.as_ref()) {
@@ -769,7 +801,7 @@ async fn random_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err(main_breed_not_found()),
+        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -777,9 +809,9 @@ async fn random_breed_image_endpoint(
 async fn random_breed_images_endpoint(
     Path((breed, count)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
     let count = parse_count_or_default_one(&count);
 
@@ -802,7 +834,7 @@ async fn random_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err(main_breed_not_found()),
+        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -810,9 +842,9 @@ async fn random_breed_images_endpoint(
 async fn list_sub_breeds_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
 
     match state.breeds_lookup.get(breed.as_ref()) {
@@ -821,7 +853,7 @@ async fn list_sub_breeds_endpoint(
             status: "success",
         })
         .into_response()),
-        None => Err(main_breed_not_found()),
+        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -829,9 +861,9 @@ async fn list_sub_breeds_endpoint(
 async fn random_sub_breed_endpoint(
     Path(breed): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
 
     match state.breeds_lookup.get(breed.as_ref()) {
@@ -846,7 +878,7 @@ async fn random_sub_breed_endpoint(
             .into_response())
         }
         Some(_) => Err(no_sub_breeds()),
-        None => Err(main_breed_not_found()),
+        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -854,9 +886,9 @@ async fn random_sub_breed_endpoint(
 async fn random_sub_breeds_endpoint(
     Path((breed, count)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
     let count = parse_count_or_default_one(&count);
 
@@ -878,7 +910,7 @@ async fn random_sub_breeds_endpoint(
             .into_response())
         }
         Some(_) => Err(no_sub_breeds()),
-        None => Err(main_breed_not_found()),
+        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
     }
 }
 
@@ -886,12 +918,12 @@ async fn random_sub_breeds_endpoint(
 async fn sub_breed_images_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found());
+        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
     };
     let maybe_images = state
         .sub_breed_images
@@ -904,7 +936,7 @@ async fn sub_breed_images_endpoint(
             status: "success",
         })
         .into_response()),
-        _ => Err(sub_breed_not_found()),
+        _ => Err(unknown_sub_breed(&state, &breed)),
     }
 }
 
@@ -912,12 +944,12 @@ async fn sub_breed_images_endpoint(
 async fn random_sub_breed_image_endpoint(
     Path((breed, sub_breed)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found());
+        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
     };
     let maybe_images = state
         .sub_breed_images
@@ -935,7 +967,7 @@ async fn random_sub_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err(sub_breed_not_found()),
+        _ => Err(unknown_sub_breed(&state, &breed)),
     }
 }
 
@@ -943,7 +975,7 @@ async fn random_sub_breed_image_endpoint(
 /// exact path to prevent repeated 404s. Remove it only after that client is corrected.
 async fn random_corgi_pembroke_image_endpoint(
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     random_breed_image_endpoint(Path(String::from("pembroke")), State(state)).await
 }
 
@@ -951,12 +983,12 @@ async fn random_corgi_pembroke_image_endpoint(
 async fn random_sub_breed_images_endpoint(
     Path((breed, sub_breed, count)): Path<(String, String, String)>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, Json<NotFoundWithCodeResponse>)> {
+) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found());
+        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found());
+        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
     };
     let count = parse_count_or_default_one(&count);
     let maybe_images = state
@@ -984,7 +1016,7 @@ async fn random_sub_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err(sub_breed_not_found()),
+        _ => Err(unknown_sub_breed(&state, &breed)),
     }
 }
 
@@ -1038,40 +1070,68 @@ fn normalize_breed_segment(input: &str) -> Option<Cow<'_, str>> {
     })
 }
 
-/// Creates the standard 404 response for a missing or invalid main breed.
-fn main_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(NotFoundWithCodeResponse {
-            status: "error",
-            message: "Breed not found (main breed does not exist)",
-            code: 404,
-        }),
-    )
+/// A breed route's 404.
+///
+/// `message` is the public error body, unchanged from before reasons existed.
+/// `reason` says more precisely what was wrong: it travels with the response
+/// as an extension (which is never sent to the client) so that
+/// `request_stats_middleware` can count it under `not_found` in `/stats`.
+#[derive(Debug)]
+struct BreedNotFound {
+    message: &'static str,
+    reason: NotFoundReason,
 }
 
-/// Creates the standard 404 response for a missing or invalid sub-breed.
-fn sub_breed_not_found() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(NotFoundWithCodeResponse {
-            status: "error",
-            message: "Breed not found (sub breed does not exist)",
-            code: 404,
-        }),
-    )
+impl IntoResponse for BreedNotFound {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::NOT_FOUND,
+            Extension(self.reason),
+            Json(NotFoundWithCodeResponse {
+                status: "error",
+                message: self.message,
+                code: 404,
+            }),
+        )
+            .into_response()
+    }
 }
 
-/// Creates the standard 404 response when a main breed has no sub-breeds.
-fn no_sub_breeds() -> (StatusCode, Json<NotFoundWithCodeResponse>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(NotFoundWithCodeResponse {
-            status: "error",
-            message: "Breed not found (no sub breeds exist for this main breed)",
-            code: 404,
-        }),
-    )
+/// The standard 404 for a main breed that is invalid or does not exist.
+fn main_breed_not_found(reason: NotFoundReason) -> BreedNotFound {
+    BreedNotFound {
+        message: "Breed not found (main breed does not exist)",
+        reason,
+    }
+}
+
+/// The standard 404 for a sub-breed that is invalid or does not exist. On
+/// sub-breed routes this is also the answer when the main breed is well formed
+/// but unknown, as it always has been; `reason` records which it was.
+fn sub_breed_not_found(reason: NotFoundReason) -> BreedNotFound {
+    BreedNotFound {
+        message: "Breed not found (sub breed does not exist)",
+        reason,
+    }
+}
+
+/// The sub-breed 404 for a well-formed main and sub-breed pair with no images,
+/// counted as an unknown main breed when that is the real cause.
+fn unknown_sub_breed(state: &AppState, breed: &str) -> BreedNotFound {
+    let reason = if state.breeds_lookup.contains_key(breed) {
+        NotFoundReason::SubBreedUnknown
+    } else {
+        NotFoundReason::MainBreedUnknown
+    };
+    sub_breed_not_found(reason)
+}
+
+/// The standard 404 when a random sub-breed is asked for but the main breed has none.
+fn no_sub_breeds() -> BreedNotFound {
+    BreedNotFound {
+        message: "Breed not found (no sub breeds exist for this main breed)",
+        reason: NotFoundReason::NoSubBreeds,
+    }
 }
 
 /// Returns the generic JSON 404 response for requests that match no registered route.
@@ -2595,35 +2655,113 @@ mod tests {
         }
     }
 
-    /// Checks the status and response bodies returned by the not-found handlers.
+    /// Every kind of breed 404 is counted under its reason, per route and in
+    /// total, and unmatched paths are counted by shape, without the path itself
+    /// ever appearing in `/stats`.
+    #[tokio::test]
+    async fn stats_count_404s_by_reason() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        for uri in [
+            "/breed/hound1/images",
+            "/breed/nope/images",
+            "/breed/nope/images/random",
+            "/breed/hound/afghan1/images",
+            "/breed/hound/nope/images",
+            "/breed/nope/afghan/images",
+            "/breed/beagle/list/random",
+            "/breeds/list/subbreeds?breeds=nope",
+            "/breeds/list/subbreeds?breeds=no%20pe",
+            "/breeds/image/PierisSoignee",
+            "/wp-admin/install.php",
+            "/breed/hound",
+        ] {
+            call(&app, uri).await;
+        }
+
+        let (_, _, body) = call(&app, "/stats").await;
+        let message = &body["message"];
+        assert_eq!(
+            message["not_found"],
+            serde_json::json!({
+                "total": 12,
+                "by_reason": {
+                    "main_breed_invalid": 2,
+                    "main_breed_unknown": 4,
+                    "no_sub_breeds": 1,
+                    "removed_breed_info_route": 1,
+                    "scanner_probe": 1,
+                    "sub_breed_invalid": 1,
+                    "sub_breed_unknown": 1,
+                    "unknown_breeds_image_path": 1
+                }
+            })
+        );
+        let reasons = |endpoint: &str| {
+            message["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["endpoint"] == endpoint)
+                .unwrap()["not_found_reasons"]
+                .clone()
+        };
+        assert_eq!(
+            reasons("/breed/{breed}/{sub_breed}/images"),
+            serde_json::json!({"main_breed_unknown": 1, "sub_breed_invalid": 1, "sub_breed_unknown": 1})
+        );
+        assert_eq!(
+            reasons(stats::UNMATCHED_ROUTE),
+            serde_json::json!({
+                "removed_breed_info_route": 1,
+                "scanner_probe": 1,
+                "unknown_breeds_image_path": 1
+            })
+        );
+        // Successful routes have no not_found_reasons key at all.
+        assert!(
+            message["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["endpoint"] == "/stats")
+                .unwrap()
+                .get("not_found_reasons")
+                .is_none()
+        );
+        let text = body.to_string();
+        for leaked in ["PierisSoignee", "wp-admin", "hound1", "nope"] {
+            assert!(!text.contains(leaked), "/stats shows {leaked}");
+        }
+    }
+
+    /// Checks the status, body and attached reason of the breed 404 helpers.
     #[tokio::test]
     async fn not_found_helpers_return_expected_payloads() {
-        let (main_status, Json(main_body)) = main_breed_not_found();
-        assert_eq!(main_status, StatusCode::NOT_FOUND);
-        assert_eq!(main_body.status, "error");
-        assert_eq!(
-            main_body.message,
-            "Breed not found (main breed does not exist)"
-        );
-        assert_eq!(main_body.code, 404);
-
-        let (sub_status, Json(sub_body)) = sub_breed_not_found();
-        assert_eq!(sub_status, StatusCode::NOT_FOUND);
-        assert_eq!(sub_body.status, "error");
-        assert_eq!(
-            sub_body.message,
-            "Breed not found (sub breed does not exist)"
-        );
-        assert_eq!(sub_body.code, 404);
-
-        let (no_sub_status, Json(no_sub_body)) = no_sub_breeds();
-        assert_eq!(no_sub_status, StatusCode::NOT_FOUND);
-        assert_eq!(no_sub_body.status, "error");
-        assert_eq!(
-            no_sub_body.message,
-            "Breed not found (no sub breeds exist for this main breed)"
-        );
-        assert_eq!(no_sub_body.code, 404);
+        for (error, message, reason) in [
+            (
+                main_breed_not_found(NotFoundReason::MainBreedUnknown),
+                "Breed not found (main breed does not exist)",
+                NotFoundReason::MainBreedUnknown,
+            ),
+            (
+                sub_breed_not_found(NotFoundReason::SubBreedInvalid),
+                "Breed not found (sub breed does not exist)",
+                NotFoundReason::SubBreedInvalid,
+            ),
+            (
+                no_sub_breeds(),
+                "Breed not found (no sub breeds exist for this main breed)",
+                NotFoundReason::NoSubBreeds,
+            ),
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.extensions().get::<NotFoundReason>(), Some(&reason));
+            assert_eq!(
+                response_json(response).await,
+                serde_json::json!({"status": "error", "message": message, "code": 404})
+            );
+        }
 
         let (fallback_status, Json(fallback_body)) = not_found_fallback().await;
         assert_eq!(fallback_status, StatusCode::NOT_FOUND);

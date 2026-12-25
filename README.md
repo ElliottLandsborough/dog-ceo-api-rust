@@ -58,6 +58,43 @@ across endpoints. Requests that match no route are counted under
 `(unmatched)`. Counts are held in memory and
 reset on every restart or deploy.
 
+The page is public, so it never shows anything a client sent: no paths, query
+strings, breed names as typed, user agents or IP addresses. Everything is
+counted against fixed labels defined in the code, which also keeps its memory
+use fixed.
+
+### Why requests got a 404
+
+`not_found.total` counts every 404 and `not_found.by_reason` splits them by
+reason. Each endpoint also has `not_found_reasons`, left out when it has no
+404s. The reasons are:
+
+| Reason | Meaning |
+| --- | --- |
+| `main_breed_invalid` | The breed name is not 1 to 64 letters, such as `german-shepherd` |
+| `main_breed_unknown` | A well-formed breed name that does not exist. On sub-breed routes the body still says "sub breed does not exist"; this records the real cause |
+| `sub_breed_invalid` | The sub-breed name is not 1 to 64 letters |
+| `sub_breed_unknown` | The breed exists but has no such sub-breed |
+| `no_sub_breeds` | A random sub-breed was asked for, but the breed has none |
+
+Requests that match no route are classified from the shape of the path, under
+`(unmatched)`:
+
+| Reason | Meaning |
+| --- | --- |
+| `root_path` | `/api/` itself |
+| `doubled_slash` | The path contains `//` |
+| `scanner_probe` | Looking for files such as `.env`, `.git`, `wp-admin` or `.php` |
+| `image_file` | An image (`.jpg`, `/img/`…) asked for from the API instead of images.dog.ceo |
+| `trailing_slash` | A route with `/` added at the end |
+| `wrong_letter_case` | A route's fixed words in the wrong case, such as `/Breeds/list` (breed names in any case work) |
+| `api_prefix_repeated` | `/api/api/…` |
+| `removed_breed_info_route` | `/breed/{breed}` or `/breed/{breed}/{sub_breed}`, which were removed |
+| `unknown_breeds_image_path` | Another path under `/breeds/image/`, such as `/breeds/image/<random words>` |
+| `unknown_breeds_list_path` | Another path under `/breeds/list/` |
+| `unknown_breed_path` | Another path under `/breed/` |
+| `other_path` | Anything else |
+
 ## Health Report
 
 [HEALTH.md](HEALTH.md) records how the API was used and where its errors came

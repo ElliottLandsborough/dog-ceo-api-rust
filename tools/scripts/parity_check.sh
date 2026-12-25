@@ -232,7 +232,10 @@ if mode == "shape_object":
     ok("object shape and count matched")
 
 # /stats values (uptime, hit counts) always differ, so only the shape is
-# compared: the same top-level keys, and the same keys inside each object.
+# compared: every key live has must be in local too, with the same type, and
+# objects must have at least live's keys. Local may have more, so a new stats
+# field passes here (and in CI and the pre-deploy checks) before it is deployed;
+# a field that disappeared fails.
 if mode == "shape_stats":
     def shape(body):
         message = body.get("message")
@@ -249,9 +252,17 @@ if mode == "shape_stats":
         return found
     if shape(local) is None:
         fail(f"local is not a successful stats response: {local}")
-    if shape(local) != shape(live):
-        fail(f"stats shape differs live={shape(live)} local={shape(local)}")
-    ok("stats shape matched")
+    local_shape, live_shape = shape(local), shape(live) or {}
+    for key, live_value in live_shape.items():
+        local_value = local_shape.get(key)
+        if isinstance(live_value, list) and isinstance(local_value, list):
+            missing = sorted(set(live_value) - set(local_value))
+            if missing:
+                fail(f"stats {key} lacks {missing} that live has")
+        elif local_value != live_value:
+            fail(f"stats {key} differs live={live_value!r} local={local_value!r}")
+    added = sorted(set(local_shape) - set(live_shape))
+    ok("stats shape matched" + (f" (new, not on live yet: {', '.join(added)})" if added else ""))
 
 # Paths with no route, compared exactly on both sides.
 if mode == "error_generic":
