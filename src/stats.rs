@@ -3,6 +3,7 @@
 //! Counts live in memory only and start from zero each time the process starts
 //! (so after every deploy).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,29 +13,71 @@ use serde::Serialize;
 /// The bucket for requests that matched no route (404 fallback).
 pub const UNMATCHED_ROUTE: &str = "(unmatched)";
 
-/// Hit counters, one per route pattern (such as `/breed/{breed}/images`), plus
-/// totals by status class.
+/// Status codes counted one by one. hyper allows 100 to 999, but nothing
+/// here sends a code past 599; any that did would count in `hits` only.
+const FIRST_STATUS: u16 = 100;
+const LAST_STATUS: u16 = 599;
+const STATUS_SLOTS: usize = (LAST_STATUS - FIRST_STATUS + 1) as usize;
+
+/// Hits for one route, by exact status code.
+struct RouteCounter {
+    by_status: Box<[AtomicU64]>,
+    other_status: AtomicU64,
+}
+
+impl RouteCounter {
+    fn new() -> Self {
+        Self {
+            by_status: (0..STATUS_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            other_status: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, status: u16) {
+        let counter = match status {
+            FIRST_STATUS..=LAST_STATUS => &self.by_status[usize::from(status - FIRST_STATUS)],
+            _ => &self.other_status,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, endpoint: &'static str) -> EndpointHits {
+        let statuses: BTreeMap<u16, u64> = self
+            .by_status
+            .iter()
+            .zip(FIRST_STATUS..)
+            .map(|(count, code)| (code, count.load(Ordering::Relaxed)))
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        let hits = statuses.values().sum::<u64>() + self.other_status.load(Ordering::Relaxed);
+        EndpointHits {
+            endpoint,
+            hits,
+            statuses,
+        }
+    }
+}
+
+/// Hit counters, one set per route pattern (such as `/breed/{breed}/images`),
+/// each split by exact status code.
 ///
 /// Counts are keyed by the route pattern, never the raw URL: the set of
 /// patterns is fixed at startup, so made-up URLs cannot grow memory. Every
-/// counter is created up front, so recording a hit takes no lock.
+/// counter is created up front (about 4 KiB per route), so recording a hit
+/// takes no lock.
 pub struct RequestStats {
     started_at: Instant,
     started_at_unix: u64,
-    routes: Vec<(&'static str, AtomicU64)>,
+    routes: Vec<(&'static str, RouteCounter)>,
     index: AHashMap<&'static str, usize>,
-    unmatched: AtomicU64,
-    status_2xx: AtomicU64,
-    status_3xx: AtomicU64,
-    status_4xx: AtomicU64,
-    status_5xx: AtomicU64,
+    unmatched: RouteCounter,
 }
 
 impl RequestStats {
     pub fn new(route_paths: impl IntoIterator<Item = &'static str>) -> Self {
-        let routes: Vec<(&'static str, AtomicU64)> = route_paths
+        let routes: Vec<(&'static str, RouteCounter)> = route_paths
             .into_iter()
-            .map(|path| (path, AtomicU64::new(0)))
+            .map(|path| (path, RouteCounter::new()))
             .collect();
         let index = routes
             .iter()
@@ -48,30 +91,17 @@ impl RequestStats {
                 .map_or(0, |d| d.as_secs()),
             routes,
             index,
-            unmatched: AtomicU64::new(0),
-            status_2xx: AtomicU64::new(0),
-            status_3xx: AtomicU64::new(0),
-            status_4xx: AtomicU64::new(0),
-            status_5xx: AtomicU64::new(0),
+            unmatched: RouteCounter::new(),
         }
     }
 
     /// Records one request. `route` is the matched route pattern, or `None`
     /// when no route matched.
     pub fn record(&self, route: Option<&str>, status: u16) {
-        let counter = route
+        route
             .and_then(|path| self.index.get(path))
-            .map_or(&self.unmatched, |&i| &self.routes[i].1);
-        counter.fetch_add(1, Ordering::Relaxed);
-
-        let class = match status {
-            200..=299 => &self.status_2xx,
-            300..=399 => &self.status_3xx,
-            400..=499 => &self.status_4xx,
-            500..=599 => &self.status_5xx,
-            _ => return,
-        };
-        class.fetch_add(1, Ordering::Relaxed);
+            .map_or(&self.unmatched, |&i| &self.routes[i].1)
+            .record(status);
     }
 
     pub fn uptime(&self) -> Duration {
@@ -87,26 +117,11 @@ impl RequestStats {
         let mut hits: Vec<EndpointHits> = self
             .routes
             .iter()
-            .map(|(path, count)| EndpointHits {
-                endpoint: path,
-                hits: count.load(Ordering::Relaxed),
-            })
+            .map(|(path, counter)| counter.snapshot(path))
             .collect();
         hits.sort_by(|a, b| b.hits.cmp(&a.hits).then(a.endpoint.cmp(b.endpoint)));
-        hits.push(EndpointHits {
-            endpoint: UNMATCHED_ROUTE,
-            hits: self.unmatched.load(Ordering::Relaxed),
-        });
+        hits.push(self.unmatched.snapshot(UNMATCHED_ROUTE));
         hits
-    }
-
-    pub fn status_counts(&self) -> StatusCounts {
-        StatusCounts {
-            status_2xx: self.status_2xx.load(Ordering::Relaxed),
-            status_3xx: self.status_3xx.load(Ordering::Relaxed),
-            status_4xx: self.status_4xx.load(Ordering::Relaxed),
-            status_5xx: self.status_5xx.load(Ordering::Relaxed),
-        }
     }
 }
 
@@ -114,9 +129,12 @@ impl RequestStats {
 pub struct EndpointHits {
     pub endpoint: &'static str,
     pub hits: u64,
+    /// Hits by exact status code; codes with no hits are left out.
+    pub statuses: BTreeMap<u16, u64>,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+/// Request totals by status class and by exact code, across endpoints.
+#[derive(Debug, Serialize, PartialEq, Eq, Default)]
 pub struct StatusCounts {
     #[serde(rename = "2xx")]
     pub status_2xx: u64,
@@ -126,6 +144,25 @@ pub struct StatusCounts {
     pub status_4xx: u64,
     #[serde(rename = "5xx")]
     pub status_5xx: u64,
+}
+
+impl StatusCounts {
+    /// Totals the per-endpoint counts into status classes and exact codes.
+    pub fn from_endpoints(endpoints: &[EndpointHits]) -> (Self, BTreeMap<u16, u64>) {
+        let mut classes = Self::default();
+        let mut codes: BTreeMap<u16, u64> = BTreeMap::new();
+        for (&code, &count) in endpoints.iter().flat_map(|e| &e.statuses) {
+            *codes.entry(code).or_default() += count;
+            match code {
+                200..=299 => classes.status_2xx += count,
+                300..=399 => classes.status_3xx += count,
+                400..=499 => classes.status_4xx += count,
+                500..=599 => classes.status_5xx += count,
+                _ => {}
+            }
+        }
+        (classes, codes)
+    }
 }
 
 /// The process's resident memory, in bytes.
@@ -201,39 +238,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_hits_by_route_and_status_class() {
+    fn counts_hits_by_route_and_exact_status() {
         let stats = RequestStats::new(["/a", "/b/{x}"]);
         stats.record(Some("/b/{x}"), 200);
+        stats.record(Some("/b/{x}"), 404);
         stats.record(Some("/b/{x}"), 404);
         stats.record(Some("/a"), 200);
         stats.record(None, 404);
         stats.record(Some("/not-registered"), 500);
+        stats.record(Some("/a"), 999);
 
+        let endpoints = stats.endpoint_hits();
         assert_eq!(
-            stats.endpoint_hits(),
+            endpoints,
             vec![
                 EndpointHits {
                     endpoint: "/b/{x}",
-                    hits: 2
+                    hits: 3,
+                    statuses: BTreeMap::from([(200, 1), (404, 2)]),
                 },
                 EndpointHits {
                     endpoint: "/a",
-                    hits: 1
+                    hits: 2,
+                    statuses: BTreeMap::from([(200, 1)]),
                 },
                 EndpointHits {
                     endpoint: UNMATCHED_ROUTE,
-                    hits: 2
+                    hits: 2,
+                    statuses: BTreeMap::from([(404, 1), (500, 1)]),
                 },
             ]
         );
         assert_eq!(
-            stats.status_counts(),
-            StatusCounts {
-                status_2xx: 2,
-                status_3xx: 0,
-                status_4xx: 2,
-                status_5xx: 1
-            }
+            StatusCounts::from_endpoints(&endpoints),
+            (
+                StatusCounts {
+                    status_2xx: 2,
+                    status_3xx: 0,
+                    status_4xx: 3,
+                    status_5xx: 1
+                },
+                BTreeMap::from([(200, 2), (404, 3), (500, 1)])
+            )
+        );
+    }
+
+    #[test]
+    fn statuses_serialize_as_an_object_keyed_by_code() {
+        let hits = EndpointHits {
+            endpoint: "/a",
+            hits: 2,
+            statuses: BTreeMap::from([(200, 1), (404, 1)]),
+        };
+        assert_eq!(
+            serde_json::to_string(&hits).unwrap(),
+            r#"{"endpoint":"/a","hits":2,"statuses":{"200":1,"404":1}}"#
         );
     }
 

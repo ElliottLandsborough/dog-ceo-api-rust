@@ -656,6 +656,7 @@ struct RequestTotals {
     total: u64,
     per_second_avg: f64,
     by_status: stats::StatusCounts,
+    by_code: BTreeMap<u16, u64>,
 }
 
 /// Reports uptime, memory, loaded data and per-endpoint hit counts since startup.
@@ -664,6 +665,7 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
     let uptime = requests.uptime();
     let endpoints = requests.endpoint_hits();
     let total: u64 = endpoints.iter().map(|e| e.hits).sum();
+    let (by_status, by_code) = stats::StatusCounts::from_endpoints(&endpoints);
     let memory = stats::process_memory().map(|m| MemoryStats {
         rss_bytes: m.resident_bytes,
         rss_human: human_bytes(m.resident_bytes),
@@ -691,7 +693,8 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
             requests: RequestTotals {
                 total,
                 per_second_avg,
-                by_status: requests.status_counts(),
+                by_status,
+                by_code,
             },
             endpoints,
         },
@@ -1683,6 +1686,10 @@ mod tests {
         assert_eq!(message["requests"]["total"], 5);
         assert_eq!(message["requests"]["by_status"]["2xx"], 3);
         assert_eq!(message["requests"]["by_status"]["4xx"], 2);
+        assert_eq!(message["requests"]["by_code"]["404"], 2);
+        let list = &message["endpoints"][0];
+        assert_eq!(list["statuses"]["200"], 2);
+        assert_eq!(list["statuses"]["404"], 1);
         assert_eq!(message["data"]["sub_breeds"], 4);
         // The endpoint list is busiest first, with the unmatched bucket last.
         assert_eq!(message["endpoints"][0]["endpoint"], "/breed/{breed}/list");
