@@ -206,6 +206,168 @@ const FIRST_STATUS: u16 = 100;
 const LAST_STATUS: u16 = 599;
 const STATUS_SLOTS: usize = (LAST_STATUS - FIRST_STATUS + 1) as usize;
 
+/// Complete minutes of recent traffic shown under `recent` in `/stats`.
+pub const RECENT_MINUTES: u64 = 60;
+
+/// Slots in each [`MinuteRing`]: the complete minutes plus the current one.
+/// Minute `m` lives in slot `m % RING_SLOTS`, so with only 60 slots the oldest
+/// complete minute would share a slot with the current minute and be wiped as
+/// soon as the current minute began.
+const RING_SLOTS: usize = RECENT_MINUTES as usize + 1;
+
+/// The current time in whole minutes since the Unix epoch.
+fn unix_minute_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60)
+}
+
+/// A count per minute for the last [`RING_SLOTS`] minutes, in fixed memory.
+///
+/// Each slot packs the minute it is counting (upper 32 bits, enough for Unix
+/// minutes until the year 10,000) with that minute's count (lower 32 bits,
+/// over 70 million requests a second before it could fill). Moving a slot on
+/// to a new minute and counting in it is then one atomic compare-and-swap, so
+/// no lock is needed and no count can be lost between the two.
+struct MinuteRing {
+    slots: [AtomicU64; RING_SLOTS],
+}
+
+impl MinuteRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn slot(&self, minute: u64) -> &AtomicU64 {
+        &self.slots[(minute % RING_SLOTS as u64) as usize]
+    }
+
+    /// Counts one event in `minute`.
+    fn add(&self, minute: u64) {
+        let slot = self.slot(minute);
+        let mut packed = slot.load(Ordering::Relaxed);
+        loop {
+            let next = match (packed >> 32).cmp(&minute) {
+                std::cmp::Ordering::Equal => packed + 1,
+                // The slot still holds an older minute: start this one.
+                std::cmp::Ordering::Less => (minute << 32) | 1,
+                // The slot has already moved on to a later minute, which
+                // happens only if this thread was delayed past a whole ring
+                // of minutes; the event is too old to show, so drop it.
+                std::cmp::Ordering::Greater => return,
+            };
+            // If another request changed the slot since we read it, try
+            // again with what it holds now.
+            match slot.compare_exchange_weak(packed, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(current) => packed = current,
+            }
+        }
+    }
+
+    /// The count for `minute`, or 0 if its slot holds another minute.
+    fn count(&self, minute: u64) -> u64 {
+        let packed = self.slot(minute).load(Ordering::Relaxed);
+        if packed >> 32 == minute {
+            packed & 0xFFFF_FFFF
+        } else {
+            0
+        }
+    }
+}
+
+/// Requests per minute, and how many of them were errors.
+struct RecentCounters {
+    requests: MinuteRing,
+    client_errors: MinuteRing,
+    server_errors: MinuteRing,
+}
+
+impl RecentCounters {
+    fn new() -> Self {
+        Self {
+            requests: MinuteRing::new(),
+            client_errors: MinuteRing::new(),
+            server_errors: MinuteRing::new(),
+        }
+    }
+
+    fn record(&self, minute: u64, status: u16) {
+        self.requests.add(minute);
+        match status {
+            400..=499 => self.client_errors.add(minute),
+            500..=599 => self.server_errors.add(minute),
+            _ => {}
+        }
+    }
+
+    fn minute(&self, minute: u64) -> MinuteCounts {
+        MinuteCounts {
+            minute_start_unix: minute * 60,
+            requests: self.requests.count(minute),
+            client_errors: self.client_errors.count(minute),
+            server_errors: self.server_errors.count(minute),
+        }
+    }
+}
+
+/// Traffic in one minute.
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub struct MinuteCounts {
+    /// When the minute began, in Unix seconds.
+    pub minute_start_unix: u64,
+    pub requests: u64,
+    /// Responses with a 4xx status.
+    pub client_errors: u64,
+    /// Responses with a 5xx status.
+    pub server_errors: u64,
+}
+
+/// Traffic over several complete minutes.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WindowTotals {
+    /// How many complete minutes are counted: fewer than the window just
+    /// after the process starts.
+    pub minutes: u64,
+    pub requests: u64,
+    pub client_errors: u64,
+    pub server_errors: u64,
+    /// `requests` over those minutes, to two decimal places.
+    pub requests_per_second: f64,
+}
+
+impl WindowTotals {
+    fn from_minutes(minutes: &[MinuteCounts]) -> Self {
+        let requests: u64 = minutes.iter().map(|m| m.requests).sum();
+        let seconds = minutes.len() as f64 * 60.0;
+        Self {
+            minutes: minutes.len() as u64,
+            requests,
+            client_errors: minutes.iter().map(|m| m.client_errors).sum(),
+            server_errors: minutes.iter().map(|m| m.server_errors).sum(),
+            requests_per_second: if seconds > 0.0 {
+                (requests as f64 / seconds * 100.0).round() / 100.0
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Recent traffic, shown as `recent` in `/stats`.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct RecentTraffic {
+    /// Each complete minute of the last hour since the process started,
+    /// oldest first.
+    pub per_minute: Vec<MinuteCounts>,
+    /// The minute in progress, so far.
+    pub current_minute: MinuteCounts,
+    pub last_5_minutes: WindowTotals,
+    pub last_60_minutes: WindowTotals,
+}
+
 /// Hits for one route, by exact status code and by why it was a 404.
 struct RouteCounter {
     by_status: Box<[AtomicU64]>,
@@ -270,6 +432,8 @@ impl RouteCounter {
 pub struct RequestStats {
     started_at: Instant,
     started_at_unix: u64,
+    /// Requests per minute over the last hour, across all routes.
+    recent: RecentCounters,
     routes: Vec<(&'static str, RouteCounter)>,
     index: AHashMap<&'static str, usize>,
     unmatched: RouteCounter,
@@ -291,6 +455,7 @@ impl RequestStats {
             started_at_unix: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            recent: RecentCounters::new(),
             routes,
             index,
             unmatched: RouteCounter::new(),
@@ -300,6 +465,7 @@ impl RequestStats {
     /// Records one request. `route` is the matched route pattern, or `None`
     /// when no route matched. `not_found` is why it was a 404, when known.
     pub fn record(&self, route: Option<&str>, status: u16, not_found: Option<NotFoundReason>) {
+        self.recent.record(unix_minute_now(), status);
         route
             .and_then(|path| self.index.get(path))
             .map_or(&self.unmatched, |&i| &self.routes[i].1)
@@ -312,6 +478,30 @@ impl RequestStats {
 
     pub fn started_at_unix(&self) -> u64 {
         self.started_at_unix
+    }
+
+    /// Requests per minute over the last hour.
+    pub fn recent_traffic(&self) -> RecentTraffic {
+        self.recent_traffic_at(unix_minute_now())
+    }
+
+    /// [`Self::recent_traffic`] as of `now_minute` (Unix minutes), for tests.
+    fn recent_traffic_at(&self, now_minute: u64) -> RecentTraffic {
+        // Minutes before the process started have no data, so leave them out
+        // rather than show zeros.
+        let first = now_minute
+            .saturating_sub(RECENT_MINUTES)
+            .max(self.started_at_unix / 60);
+        let per_minute: Vec<MinuteCounts> = (first..now_minute)
+            .map(|minute| self.recent.minute(minute))
+            .collect();
+        let last_5 = &per_minute[per_minute.len().saturating_sub(5)..];
+        RecentTraffic {
+            last_5_minutes: WindowTotals::from_minutes(last_5),
+            last_60_minutes: WindowTotals::from_minutes(&per_minute),
+            current_minute: self.recent.minute(now_minute),
+            per_minute,
+        }
     }
 
     /// Hits for every route, busiest first, with the unmatched bucket last.
@@ -645,5 +835,103 @@ mod tests {
         ] {
             assert_eq!(classify_unmatched(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn minute_ring_counts_per_minute_and_reuses_slots() {
+        let ring = MinuteRing::new();
+        ring.add(1000);
+        ring.add(1000);
+        ring.add(1001);
+        assert_eq!(ring.count(1000), 2);
+        assert_eq!(ring.count(1001), 1);
+        assert_eq!(ring.count(1002), 0);
+
+        // A whole ring later, minute 1000's slot starts again from zero.
+        let later = 1000 + RING_SLOTS as u64;
+        ring.add(later);
+        assert_eq!(ring.count(later), 1);
+        assert_eq!(ring.count(1000), 0, "the old minute is gone");
+
+        // A late event for the old minute does not wipe the newer one.
+        ring.add(1000);
+        assert_eq!(ring.count(later), 1);
+        assert_eq!(ring.count(1000), 0);
+    }
+
+    #[test]
+    fn recent_traffic_lists_complete_minutes_since_start() {
+        let stats = RequestStats::new(["/a"]);
+        let start = stats.started_at_unix / 60;
+        for (minute, status) in [
+            (start, 200),
+            (start, 404),
+            (start + 1, 200),
+            (start + 1, 500),
+            (start + 1, 200),
+            (start + 2, 200),
+        ] {
+            stats.recent.record(minute, status);
+        }
+
+        let recent = stats.recent_traffic_at(start + 2);
+        assert_eq!(
+            recent.per_minute,
+            vec![
+                MinuteCounts {
+                    minute_start_unix: start * 60,
+                    requests: 2,
+                    client_errors: 1,
+                    server_errors: 0
+                },
+                MinuteCounts {
+                    minute_start_unix: (start + 1) * 60,
+                    requests: 3,
+                    client_errors: 0,
+                    server_errors: 1
+                },
+            ]
+        );
+        assert_eq!(recent.current_minute.requests, 1);
+        assert_eq!(
+            recent.last_60_minutes,
+            WindowTotals {
+                minutes: 2,
+                requests: 5,
+                client_errors: 1,
+                server_errors: 1,
+                requests_per_second: 0.04
+            }
+        );
+    }
+
+    #[test]
+    fn recent_traffic_keeps_the_last_hour_and_last_five_minutes() {
+        let stats = RequestStats::new(["/a"]);
+        let start = stats.started_at_unix / 60;
+        // One request a minute for two hours, then look from the end.
+        for minute in start..start + 120 {
+            stats.recent.record(minute, 200);
+        }
+        let recent = stats.recent_traffic_at(start + 120);
+        assert_eq!(recent.per_minute.len(), 60);
+        assert_eq!(recent.per_minute[0].minute_start_unix, (start + 60) * 60);
+        assert!(recent.per_minute.iter().all(|m| m.requests == 1));
+        assert_eq!(recent.last_5_minutes.minutes, 5);
+        assert_eq!(recent.last_5_minutes.requests, 5);
+        assert_eq!(recent.last_60_minutes.requests, 60);
+        assert_eq!(recent.current_minute.requests, 0);
+    }
+
+    #[test]
+    fn recording_a_request_counts_it_in_the_current_minute() {
+        let stats = RequestStats::new(["/a"]);
+        stats.record(Some("/a"), 200, None);
+        stats.record(None, 404, None);
+        let recent = stats.recent_traffic();
+        // Recording and reading may straddle a minute boundary.
+        let counted =
+            recent.current_minute.requests + recent.per_minute.last().map_or(0, |m| m.requests);
+        assert_eq!(counted, 2);
     }
 }

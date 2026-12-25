@@ -673,6 +673,8 @@ struct StatsMessage {
     memory: Option<MemoryStats>,
     data: DataStats,
     requests: RequestTotals,
+    /// Requests per minute over the last hour.
+    recent: stats::RecentTraffic,
     not_found: NotFoundStats,
     endpoints: Vec<stats::EndpointHits>,
 }
@@ -776,6 +778,7 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
                 by_status,
                 by_code,
             },
+            recent: requests.recent_traffic(),
             not_found,
             endpoints,
         },
@@ -2940,6 +2943,37 @@ mod tests {
         let started_at = body["message"]["process_started_at_unix"].as_u64().unwrap();
         assert!(built_at > 1_700_000_000, "{built_at}");
         assert!(built_at <= started_at, "built after the process started");
+    }
+
+    /// `/stats` shows recent traffic, counting requests in the current minute.
+    #[tokio::test]
+    async fn stats_show_recent_traffic() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        call(&app, "/breeds/list").await;
+        call(&app, "/nope").await;
+        let (_, _, body) = call(&app, "/stats").await;
+        let recent = &body["message"]["recent"];
+        // The two requests above, in this minute or (across a minute
+        // boundary) the last complete one. /stats itself is counted after it
+        // answers.
+        let current = recent["current_minute"]["requests"].as_u64().unwrap();
+        let previous = recent["per_minute"]
+            .as_array()
+            .unwrap()
+            .last()
+            .map_or(0, |m| m["requests"].as_u64().unwrap());
+        assert_eq!(current + previous, 2);
+        for window in ["last_5_minutes", "last_60_minutes"] {
+            for key in [
+                "minutes",
+                "requests",
+                "client_errors",
+                "server_errors",
+                "requests_per_second",
+            ] {
+                assert!(recent[window].get(key).is_some(), "{window}.{key}");
+            }
+        }
     }
 
     /// Checks the status, body and attached reason of the breed 404 helpers.

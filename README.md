@@ -131,6 +131,21 @@ alone, then the breed's, are tried as exact names only (`spaniel/springer` →
 `springer`). These rules are a best guess for spotting common mistakes, not a
 promise of what the client meant.
 
+### Recent traffic
+
+`recent` shows requests per minute over the last hour, across all routes, so a
+spike or a burst of errors shows up without waiting for the nginx logs:
+
+| Field | Meaning |
+| --- | --- |
+| `per_minute` | Each complete minute of the last 60, oldest first, as `minute_start_unix` (Unix seconds), `requests`, `client_errors` (4xx) and `server_errors` (5xx). Minutes before the process started are left out, so the list is shorter just after a deploy. |
+| `current_minute` | The same counts for the minute in progress, so far. |
+| `last_5_minutes`, `last_60_minutes` | Totals over the last 5 and 60 complete minutes, with how many `minutes` were counted and the average `requests_per_second`. |
+
+The counters use a fixed 61-slot ring per count (see
+[src/stats.rs](src/stats.rs)), so memory does not grow with traffic, and like
+everything else here they start from zero when the process restarts.
+
 ## Health Report
 
 [HEALTH.md](HEALTH.md) records how the API was used and where its errors came
