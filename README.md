@@ -63,6 +63,15 @@ strings, breed names as typed, user agents or IP addresses. Everything is
 counted against fixed labels defined in the code, which also keeps its memory
 use fixed.
 
+### Build
+
+`build.git_commit` is the commit the running binary was built from, and
+`build.built_at_unix` when it was built. The Docker image has no `.git`
+folder, so `make build-runtime-image` passes the commit in as the `GIT_COMMIT`
+build argument; other builds read it from git (the commit `HEAD` points at,
+without uncommitted changes). `make verify-remote` checks that production runs
+the local `HEAD` after a deploy.
+
 ### Why requests got a 404
 
 `not_found.total` counts every 404 and `not_found.by_reason` splits them by
@@ -244,13 +253,17 @@ Finally it runs `make verify-remote`, which checks the live API with
 - `/api/stats` shows a process started in the last 15 minutes, so the new
   container is the one answering.
 - The API loaded as many images as the local `manifest.nul` lists.
+- `/api/stats` shows `build.git_commit` equal to the local `HEAD`, the commit
+  that was deployed.
 - Every route answers with the expected status and shape, including the main
   error messages.
 - `HEAD` answers 200, `OPTIONS` 204 and `POST` 405.
 - A returned image URL exists, and the public JSON and image headers are right.
 
 `make verify-remote` can be run on its own after a deploy; long after one, use
-`MAX_AGE_SECONDS= make verify-remote` to skip the process age check.
+`MAX_AGE_SECONDS= make verify-remote` to skip the process age check, and
+`EXPECTED_COMMIT=` to skip the commit check (for example after committing
+something new that is not deployed yet).
 
 The container runs read-only as a non-root user, with a 64 MB `/tmp`. On the
 server, `systemctl --user status dog-ceo-api-rust` shows the service.

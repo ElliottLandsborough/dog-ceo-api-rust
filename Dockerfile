@@ -42,10 +42,16 @@ COPY --from=manifest-builder /manifest/manifest.nul ./manifest.nul
 
 ARG RUST_TARGET_CPU=x86-64-v3
 
+# The commit being built, shown under `build` in /stats. .git is not copied
+# into the image, so `make build-runtime-image` passes it in; build.rs reads it
+# from DOG_CEO_GIT_COMMIT.
+ARG GIT_COMMIT=unknown
+
 # Build a static Linux x86_64 binary with the processed image inventory embedded.
 RUN rustup target add x86_64-unknown-linux-musl && \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   RUSTFLAGS="-C target-cpu=${RUST_TARGET_CPU}" \
+  DOG_CEO_GIT_COMMIT="${GIT_COMMIT}" \
   cargo build --release --target x86_64-unknown-linux-musl && \
   install -Dm755 /app/target/x86_64-unknown-linux-musl/release/dog-ceo-api-rust /usr/local/bin/dog-ceo-api-rust
 

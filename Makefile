@@ -172,8 +172,9 @@ push-prepared-images: require-images
 refresh-manifest:
 	docker buildx build --platform $(REMOTE_PLATFORM) --build-arg PREPARED_IMAGES_IMAGE="$(PREPARED_IMAGES_IMAGE)" --target manifest-export --output type=local,dest=. .
 
+# GIT_COMMIT is shown under `build` in /stats and checked by verify-remote.
 build-runtime-image: refresh-manifest
-	docker build --platform $(REMOTE_PLATFORM) --build-arg PREPARED_IMAGES_IMAGE="$(PREPARED_IMAGES_IMAGE)" --build-arg RUST_TARGET_CPU="$(TARGET_CPU)" --target runtime -t $(RUNTIME_IMAGE_NAME) .
+	docker build --platform $(REMOTE_PLATFORM) --build-arg PREPARED_IMAGES_IMAGE="$(PREPARED_IMAGES_IMAGE)" --build-arg RUST_TARGET_CPU="$(TARGET_CPU)" --build-arg GIT_COMMIT="$$(git rev-parse HEAD)" --target runtime -t $(RUNTIME_IMAGE_NAME) .
 
 build-static-image:
 	docker build --platform $(REMOTE_PLATFORM) --build-arg PREPARED_IMAGES_IMAGE="$(PREPARED_IMAGES_IMAGE)" --target images -t $(IMAGES_IMAGE_NAME) .

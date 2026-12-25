@@ -11,13 +11,17 @@
 #      container is the one answering, not the old one.
 #   3. The number of images it loaded matches the local manifest.nul, which
 #      `make build-runtime-image` refreshes from the image set it builds with.
-#   4. Every route answers with the expected status and shape.
-#   5. HEAD, OPTIONS and POST behave as nginx and the API should.
-#   6. A returned image URL exists on the image server.
+#   4. It was built from EXPECTED_COMMIT (`build.git_commit` in /stats).
+#   5. Every route answers with the expected status and shape.
+#   6. HEAD, OPTIONS and POST behave as nginx and the API should.
+#   7. A returned image URL exists on the image server.
 #
 # Environment:
 #   MAX_AGE_SECONDS  how recently the process must have started (default 900).
 #                    Set MAX_AGE_SECONDS= to skip, e.g. long after a deploy.
+#   EXPECTED_COMMIT  the commit the API should be built from (default: the
+#                    local HEAD, which is what make deploy-to-production
+#                    builds). Set EXPECTED_COMMIT= to skip.
 #   MANIFEST         manifest to count images in (default manifest.nul in the
 #                    repo root). Skipped if the file does not exist.
 #   RETRIES, RETRY_DELAY  how long to wait for the API (default 10 x 3 s).
@@ -31,6 +35,9 @@ API="${PUBLIC_URL}/api"
 MAX_AGE_SECONDS="${MAX_AGE_SECONDS-900}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MANIFEST="${MANIFEST:-${ROOT}/manifest.nul}"
+if [[ -z "${EXPECTED_COMMIT+set}" ]]; then
+  EXPECTED_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || true)"
+fi
 RETRIES="${RETRIES:-10}"
 RETRY_DELAY="${RETRY_DELAY:-3}"
 
@@ -57,17 +64,18 @@ if ! curl -fsS -o "${stats_file}" --retry "${RETRIES}" --retry-delay "${RETRY_DE
 fi
 pass "${API}/stats answers"
 
-# 2 and 3. The process is new and loaded the expected images.
+# 2, 3 and 4. The process is new, loaded the expected images and runs the
+# expected commit.
 manifest_images=""
 if [[ -f "${MANIFEST}" ]]; then
   manifest_images=$(tr '\0' '\n' < "${MANIFEST}" | grep -c . || true)
 fi
-if ! python3 - "${stats_file}" "${MAX_AGE_SECONDS}" "${manifest_images}" <<'PY'
+if ! python3 - "${stats_file}" "${MAX_AGE_SECONDS}" "${manifest_images}" "${EXPECTED_COMMIT}" <<'PY'
 import json
 import sys
 import time
 
-stats_file, max_age, manifest_images = sys.argv[1:4]
+stats_file, max_age, manifest_images, expected_commit = sys.argv[1:5]
 message = json.load(open(stats_file, encoding="utf-8"))["message"]
 failed = False
 
@@ -94,13 +102,24 @@ if manifest_images:
 else:
     print(f"SKIP image count check (no local manifest; API loaded {images})")
 
+commit = message.get("build", {}).get("git_commit")
+if expected_commit:
+    if commit == expected_commit:
+        print(f"OK   API was built from commit {commit}")
+    else:
+        print(f"FAIL API was built from commit {commit}, expected {expected_commit} "
+              "(set EXPECTED_COMMIT= to skip this check)")
+        failed = True
+else:
+    print(f"SKIP commit check (API was built from commit {commit})")
+
 sys.exit(1 if failed else 0)
 PY
 then
   FAILED=1
 fi
 
-# 4. Every route: path|status|expected
+# 5. Every route: path|status|expected
 #    expected is string, array, object, or the exact error message.
 ROUTES=$(cat <<'EOF'
 /breeds/list/all|200|object
@@ -166,7 +185,7 @@ PY
   fi
 done <<< "${ROUTES}"
 
-# 5. Methods. nginx answers OPTIONS and POST before the API sees them.
+# 6. Methods. nginx answers OPTIONS and POST before the API sees them.
 check_method() {
   local method="$1" expected="$2"
   local code
@@ -185,7 +204,7 @@ check_method HEAD 200
 check_method OPTIONS 204
 check_method POST 405
 
-# 6. A returned image exists.
+# 7. A returned image exists.
 image_url=$(curl -sS "${API}/breeds/image/random" \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["message"])' || true)
 image_code=$(curl -sS -o /dev/null -I -w '%{http_code}' "${image_url}" 2>/dev/null || echo 000)

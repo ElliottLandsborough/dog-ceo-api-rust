@@ -664,6 +664,7 @@ struct StatsResponse {
 #[derive(Serialize)]
 struct StatsMessage {
     version: &'static str,
+    build: BuildInfo,
     process_started_at_unix: u64,
     uptime_seconds: u64,
     uptime_human: String,
@@ -686,6 +687,26 @@ struct NotFoundStats {
     breed_near_misses: Vec<near_miss::NearMiss>,
     /// Missing breed names that looked like no breed.
     unrecognised_breed_names: u64,
+}
+
+/// Which commit the running binary was built from, and when. Set by build.rs.
+/// `make verify-remote` checks `git_commit` after a deploy.
+#[derive(Serialize)]
+struct BuildInfo {
+    /// The full commit hash, or `unknown` if it could not be found at build time.
+    git_commit: &'static str,
+    /// When the binary was built, in Unix seconds.
+    built_at_unix: u64,
+}
+
+impl BuildInfo {
+    fn current() -> Self {
+        Self {
+            git_commit: env!("DOG_CEO_GIT_COMMIT"),
+            // build.rs always writes digits; 0 would mean it did not.
+            built_at_unix: env!("DOG_CEO_BUILT_AT_UNIX").parse().unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -739,6 +760,7 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
     Json(StatsResponse {
         message: StatsMessage {
             version: env!("CARGO_PKG_VERSION"),
+            build: BuildInfo::current(),
             process_started_at_unix: requests.started_at_unix(),
             uptime_seconds: uptime.as_secs(),
             uptime_human: human_duration(uptime),
@@ -2904,6 +2926,20 @@ mod tests {
         ] {
             assert!(!text.contains(leaked), "/stats shows {leaked}");
         }
+    }
+
+    /// `/stats` shows the commit and build time build.rs recorded.
+    #[tokio::test]
+    async fn stats_show_build_commit_and_time() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        let (_, _, body) = call(&app, "/stats").await;
+        let build = &body["message"]["build"];
+        assert_eq!(build["git_commit"], env!("DOG_CEO_GIT_COMMIT"));
+        assert!(!build["git_commit"].as_str().unwrap().is_empty());
+        let built_at = build["built_at_unix"].as_u64().unwrap();
+        let started_at = body["message"]["process_started_at_unix"].as_u64().unwrap();
+        assert!(built_at > 1_700_000_000, "{built_at}");
+        assert!(built_at <= started_at, "built after the process started");
     }
 
     /// Checks the status, body and attached reason of the breed 404 helpers.
