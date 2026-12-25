@@ -1,4 +1,5 @@
 mod manifest;
+mod near_miss;
 mod stats;
 
 use ahash::AHashMap;
@@ -29,6 +30,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use manifest::{MAX_BREED_SEGMENT_LEN, parse_manifest_entry};
+use near_miss::NearMisses;
 use stats::{NotFoundReason, RequestStats, human_bytes, human_duration};
 
 // musl's built-in allocator is slow under multi-threaded load, and every request allocates.
@@ -111,6 +113,8 @@ struct AppState {
     list_main_breeds_json: Bytes,
     /// Per-endpoint hit counts for `/stats`, kept in memory only.
     requests: RequestStats,
+    /// Which real breeds missing breed names looked like, for `/stats`.
+    near_misses: NearMisses,
 }
 
 /// Resolves a breed name to its nonempty image-ID list in shared storage.
@@ -311,7 +315,7 @@ async fn list_multiple_sub_breeds(
         .into_response();
     }
 
-    match collect_sub_breeds(&state.breeds_lookup, &breeds) {
+    match collect_sub_breeds(&state.breeds_lookup, &state.near_misses, &breeds) {
         Ok(message) => Json(SubBreedsByBreedResponse {
             message,
             status: "success",
@@ -397,8 +401,11 @@ fn trim_breed_value(value: Vec<u8>) -> Vec<u8> {
 }
 
 /// Resolves each requested breed to its sub-breeds, failing the entire request on invalid input.
+///
+/// A breed that is invalid or does not exist is noted in `near_misses`.
 fn collect_sub_breeds<'a>(
     breeds_lookup: &'a FastMap<String, Vec<String>>,
+    near_misses: &NearMisses,
     breeds: &[Vec<u8>],
 ) -> Result<BTreeMap<String, &'a [String]>, Response> {
     let mut message = BTreeMap::new();
@@ -408,12 +415,15 @@ fn collect_sub_breeds<'a>(
             .ok()
             .and_then(normalize_breed_segment)
         else {
+            // Bytes that are not UTF-8 become U+FFFD, which counts as unrecognised.
+            near_misses.record_name(&String::from_utf8_lossy(breed));
             return Err(invalid_breed_in_list(
                 breed,
                 NotFoundReason::MainBreedInvalid,
             ));
         };
         let Some(sub_breeds) = breeds_lookup.get(normalized.as_ref()) else {
+            near_misses.record_name(&normalized);
             return Err(invalid_breed_in_list(
                 breed,
                 NotFoundReason::MainBreedUnknown,
@@ -662,8 +672,20 @@ struct StatsMessage {
     memory: Option<MemoryStats>,
     data: DataStats,
     requests: RequestTotals,
-    not_found: stats::NotFoundTotals,
+    not_found: NotFoundStats,
     endpoints: Vec<stats::EndpointHits>,
+}
+
+#[derive(Serialize)]
+struct NotFoundStats {
+    /// `total` and `by_reason`.
+    #[serde(flatten)]
+    totals: stats::NotFoundTotals,
+    /// The real breeds that missing breed names looked like, most requested
+    /// first. Only breed paths from the manifest appear here, never a name as sent.
+    breed_near_misses: Vec<near_miss::NearMiss>,
+    /// Missing breed names that looked like no breed.
+    unrecognised_breed_names: u64,
 }
 
 #[derive(Serialize)]
@@ -696,7 +718,12 @@ async fn stats_endpoint(State(state): State<Arc<AppState>>) -> Response {
     let endpoints = requests.endpoint_hits();
     let total: u64 = endpoints.iter().map(|e| e.hits).sum();
     let (by_status, by_code) = stats::StatusCounts::from_endpoints(&endpoints);
-    let not_found = stats::NotFoundTotals::from_endpoints(&endpoints);
+    let (breed_near_misses, unrecognised_breed_names) = state.near_misses.snapshot();
+    let not_found = NotFoundStats {
+        totals: stats::NotFoundTotals::from_endpoints(&endpoints),
+        breed_near_misses,
+        unrecognised_breed_names,
+    };
     let memory = stats::process_memory().map(|m| MemoryStats {
         rss_bytes: m.resident_bytes,
         rss_human: human_bytes(m.resident_bytes),
@@ -768,7 +795,11 @@ async fn breed_images_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
 
     match get_breed_images(&state, breed.as_ref()) {
@@ -777,7 +808,11 @@ async fn breed_images_endpoint(
             status: "success",
         })
         .into_response()),
-        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        _ => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -787,7 +822,11 @@ async fn random_breed_image_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
 
     match get_breed_images(&state, breed.as_ref()) {
@@ -801,7 +840,11 @@ async fn random_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        _ => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -811,7 +854,11 @@ async fn random_breed_images_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
     let count = parse_count_or_default_one(&count);
 
@@ -834,7 +881,11 @@ async fn random_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        _ => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -844,7 +895,11 @@ async fn list_sub_breeds_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
 
     match state.breeds_lookup.get(breed.as_ref()) {
@@ -853,7 +908,11 @@ async fn list_sub_breeds_endpoint(
             status: "success",
         })
         .into_response()),
-        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        None => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -863,7 +922,11 @@ async fn random_sub_breed_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
 
     match state.breeds_lookup.get(breed.as_ref()) {
@@ -878,7 +941,11 @@ async fn random_sub_breed_endpoint(
             .into_response())
         }
         Some(_) => Err(no_sub_breeds()),
-        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        None => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -888,7 +955,11 @@ async fn random_sub_breeds_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedInvalid,
+        ));
     };
     let count = parse_count_or_default_one(&count);
 
@@ -910,7 +981,11 @@ async fn random_sub_breeds_endpoint(
             .into_response())
         }
         Some(_) => Err(no_sub_breeds()),
-        None => Err(main_breed_not_found(NotFoundReason::MainBreedUnknown)),
+        None => Err(missing_main_breed(
+            &state,
+            &breed,
+            NotFoundReason::MainBreedUnknown,
+        )),
     }
 }
 
@@ -920,10 +995,20 @@ async fn sub_breed_images_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            main_breed_not_found(NotFoundReason::MainBreedInvalid),
+        ));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            sub_breed_not_found(NotFoundReason::SubBreedInvalid),
+        ));
     };
     let maybe_images = state
         .sub_breed_images
@@ -936,7 +1021,7 @@ async fn sub_breed_images_endpoint(
             status: "success",
         })
         .into_response()),
-        _ => Err(unknown_sub_breed(&state, &breed)),
+        _ => Err(unknown_sub_breed(&state, &breed, &sub_breed)),
     }
 }
 
@@ -946,10 +1031,20 @@ async fn random_sub_breed_image_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            main_breed_not_found(NotFoundReason::MainBreedInvalid),
+        ));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            sub_breed_not_found(NotFoundReason::SubBreedInvalid),
+        ));
     };
     let maybe_images = state
         .sub_breed_images
@@ -967,7 +1062,7 @@ async fn random_sub_breed_image_endpoint(
             })
             .into_response())
         }
-        _ => Err(unknown_sub_breed(&state, &breed)),
+        _ => Err(unknown_sub_breed(&state, &breed, &sub_breed)),
     }
 }
 
@@ -985,10 +1080,20 @@ async fn random_sub_breed_images_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, BreedNotFound> {
     let Some(breed) = normalize_breed_segment(&breed) else {
-        return Err(main_breed_not_found(NotFoundReason::MainBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            main_breed_not_found(NotFoundReason::MainBreedInvalid),
+        ));
     };
     let Some(sub_breed) = normalize_breed_segment(&sub_breed) else {
-        return Err(sub_breed_not_found(NotFoundReason::SubBreedInvalid));
+        return Err(missing_breed_pair(
+            &state,
+            &breed,
+            &sub_breed,
+            sub_breed_not_found(NotFoundReason::SubBreedInvalid),
+        ));
     };
     let count = parse_count_or_default_one(&count);
     let maybe_images = state
@@ -1016,7 +1121,7 @@ async fn random_sub_breed_images_endpoint(
             })
             .into_response())
         }
-        _ => Err(unknown_sub_breed(&state, &breed)),
+        _ => Err(unknown_sub_breed(&state, &breed, &sub_breed)),
     }
 }
 
@@ -1116,14 +1221,35 @@ fn sub_breed_not_found(reason: NotFoundReason) -> BreedNotFound {
 }
 
 /// The sub-breed 404 for a well-formed main and sub-breed pair with no images,
-/// counted as an unknown main breed when that is the real cause.
-fn unknown_sub_breed(state: &AppState, breed: &str) -> BreedNotFound {
+/// counted as an unknown main breed when that is the real cause, and noted in
+/// `near_misses`.
+fn unknown_sub_breed(state: &AppState, breed: &str, sub_breed: &str) -> BreedNotFound {
     let reason = if state.breeds_lookup.contains_key(breed) {
         NotFoundReason::SubBreedUnknown
     } else {
         NotFoundReason::MainBreedUnknown
     };
-    sub_breed_not_found(reason)
+    missing_breed_pair(state, breed, sub_breed, sub_breed_not_found(reason))
+}
+
+/// The main-breed 404 for a breed that is invalid or does not exist. `name` is
+/// noted in `near_misses`, which counts the real breed it looked like (only
+/// that breed's name is ever shown in `/stats`).
+fn missing_main_breed(state: &AppState, name: &str, reason: NotFoundReason) -> BreedNotFound {
+    state.near_misses.record_name(name);
+    main_breed_not_found(reason)
+}
+
+/// Notes the breed pair a sub-breed route asked for in `near_misses`, then
+/// returns `error` unchanged.
+fn missing_breed_pair(
+    state: &AppState,
+    breed: &str,
+    sub_breed: &str,
+    error: BreedNotFound,
+) -> BreedNotFound {
+    state.near_misses.record_pair(breed, sub_breed);
+    error
 }
 
 /// The standard 404 when a random sub-breed is asked for but the main breed has none.
@@ -1306,6 +1432,7 @@ fn build_state(manifest: &'static [u8]) -> AppState {
         })
         .expect("serialize cached /breeds/list response"),
     );
+    let near_misses = NearMisses::new(&breeds);
     let breeds_lookup: FastMap<String, Vec<String>> = breeds.into_iter().collect();
     let (breed_index, main_breed_images) =
         index_breed_images(&main_breeds, build_breed_image_map(&manifest_images));
@@ -1316,6 +1443,7 @@ fn build_state(manifest: &'static [u8]) -> AppState {
 
     AppState {
         requests: RequestStats::new(api_routes().into_iter().map(|(path, _)| path)),
+        near_misses,
         urls,
         breeds_lookup,
         main_breeds,
@@ -1480,6 +1608,7 @@ mod tests {
             list_all_breeds_json: Bytes::new(),
             list_main_breeds_json: Bytes::new(),
             requests: RequestStats::new(api_routes().into_iter().map(|(path, _)| path)),
+            near_misses: NearMisses::new(&BTreeMap::new()),
         })
     }
 
@@ -2680,20 +2809,18 @@ mod tests {
 
         let (_, _, body) = call(&app, "/stats").await;
         let message = &body["message"];
+        assert_eq!(message["not_found"]["total"], 12);
         assert_eq!(
-            message["not_found"],
+            message["not_found"]["by_reason"],
             serde_json::json!({
-                "total": 12,
-                "by_reason": {
-                    "main_breed_invalid": 2,
-                    "main_breed_unknown": 4,
-                    "no_sub_breeds": 1,
-                    "removed_breed_info_route": 1,
-                    "scanner_probe": 1,
-                    "sub_breed_invalid": 1,
-                    "sub_breed_unknown": 1,
-                    "unknown_breeds_image_path": 1
-                }
+                "main_breed_invalid": 2,
+                "main_breed_unknown": 4,
+                "no_sub_breeds": 1,
+                "removed_breed_info_route": 1,
+                "scanner_probe": 1,
+                "sub_breed_invalid": 1,
+                "sub_breed_unknown": 1,
+                "unknown_breeds_image_path": 1
             })
         );
         let reasons = |endpoint: &str| {
@@ -2730,6 +2857,51 @@ mod tests {
         );
         let text = body.to_string();
         for leaked in ["PierisSoignee", "wp-admin", "hound1", "nope"] {
+            assert!(!text.contains(leaked), "/stats shows {leaked}");
+        }
+    }
+
+    /// Missing breed names count towards the real breed they looked like, in
+    /// every kind of breed route, and `/stats` shows only real breed paths.
+    #[tokio::test]
+    async fn stats_show_which_breed_missing_names_looked_like() {
+        let app = build_router(build_state(TEST_MANIFEST));
+        for uri in [
+            "/breed/houndafghan/images",
+            "/breed/afghanhound/images/random",
+            "/breed/beagel/list",
+            "/breed/Beagle-X/images/random/2",
+            "/breed/afghan/hound/images",
+            "/breed/hound/afgan/images/random",
+            "/breed/houndd/basset/images",
+            "/breeds/list/subbreeds?breeds=pembrok",
+            "/breeds/list/subbreeds?breeds=%3Cscript%3E",
+            "/breed/catdog/images",
+        ] {
+            assert_eq!(call(&app, uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        let (_, _, body) = call(&app, "/stats").await;
+        let not_found = &body["message"]["not_found"];
+        assert_eq!(
+            not_found["breed_near_misses"],
+            serde_json::json!([
+                {"looked_like": "hound/afghan", "requests": 4},
+                {"looked_like": "beagle", "requests": 2},
+                {"looked_like": "hound/basset", "requests": 1},
+                {"looked_like": "pembroke", "requests": 1},
+            ])
+        );
+        assert_eq!(not_found["unrecognised_breed_names"], 2);
+        let text = body.to_string();
+        for leaked in [
+            "houndafghan",
+            "beagel",
+            "afgan",
+            "script",
+            "catdog",
+            "pembrok\"",
+        ] {
             assert!(!text.contains(leaked), "/stats shows {leaked}");
         }
     }

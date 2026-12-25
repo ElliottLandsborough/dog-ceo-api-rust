@@ -95,6 +95,33 @@ Requests that match no route are classified from the shape of the path, under
 | `unknown_breed_path` | Another path under `/breed/` |
 | `other_path` | Anything else |
 
+### Breeds that missing names looked like
+
+`not_found.breed_near_misses` lists the real breeds that missing breed names
+most likely meant, most requested first, such as
+`{"looked_like": "german/shepherd", "requests": 5448}` for requests to
+`/breed/germanshepherd/...`. Only breed paths from the manifest appear, never a
+name as it was sent. Names that look like no breed are counted in
+`not_found.unrecognised_breed_names`.
+
+A name is matched in this order (see [src/near_miss.rs](src/near_miss.rs)),
+ignoring letter case and the separators `-`, `_` and space:
+
+1. Another way of writing a breed: its name, its sub-breed alone (`basset`), or
+   the two run together either way round (`germanshepherd`, `bloodhound`).
+   Sub-breeds that belong to more than one breed (`english`) are not guessed.
+2. The single closest of those within one typo (names up to 5 letters) or two
+   (`leonberger` → `leonberg`).
+3. The longest breed name of 4 or more letters inside it (`siberianhusky` →
+   `husky`).
+
+On sub-breed routes the pair is also tried swapped (`bichon/frise` →
+`frise/bichon`), run together (`terrier/bull` → `bullterrier`), and with a
+typo in one half (`hound/afgan`). If none of that works, the sub-breed's name
+alone, then the breed's, are tried as exact names only (`spaniel/springer` →
+`springer`). These rules are a best guess for spotting common mistakes, not a
+promise of what the client meant.
+
 ## Health Report
 
 [HEALTH.md](HEALTH.md) records how the API was used and where its errors came
