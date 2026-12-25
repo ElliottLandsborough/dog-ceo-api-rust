@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/ElliottLandsborough/dog-ceo-api-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ElliottLandsborough/dog-ceo-api-rust/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/ElliottLandsborough/dog-ceo-api-rust/branch/main/graph/badge.svg)](https://codecov.io/gh/ElliottLandsborough/dog-ceo-api-rust)
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/ecdc0aa30d844e0b9c68a62cb93d9d8e)](https://app.codacy.com/gh/ElliottLandsborough/dog-ceo-api-rust/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 
 ## Support
 
