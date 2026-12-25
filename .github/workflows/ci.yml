@@ -30,6 +30,35 @@ jobs:
       - name: make test
         run: make test
 
+  # Measures test coverage and sends it to Codecov for the README badge.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: make coverage
+        run: make coverage
+
+      # Needs the repository secret CODECOV_TOKEN. Pull requests from forks
+      # get no secrets, so a failed upload does not fail the run.
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
   # Runs the server and compares it with production. Only starts if check/test passed.
   parity:
     name: Headers, parity and edge cases vs prod

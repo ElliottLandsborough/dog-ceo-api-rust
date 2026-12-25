@@ -1,5 +1,8 @@
 # dog-ceo-api-rust
 
+[![CI](https://github.com/ElliottLandsborough/dog-ceo-api-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ElliottLandsborough/dog-ceo-api-rust/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/ElliottLandsborough/dog-ceo-api-rust/branch/main/graph/badge.svg)](https://codecov.io/gh/ElliottLandsborough/dog-ceo-api-rust)
+
 ## Support
 
 [Buy me a dog treat](https://paypal.me/elliottlan)

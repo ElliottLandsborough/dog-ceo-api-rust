@@ -38,7 +38,7 @@ BREED_CHECK_DIR ?= tools/breed-check
 BREED_CHECK_PYTHON ?= python3.12
 BREED_CHECK_ARGS ?=
 
-.PHONY: help check test headers build build-release run run-prod parity parity-start clean \
+.PHONY: help check test coverage headers build build-release run run-prod parity parity-start clean \
 	fetch-images refresh-images require-images cleanup-images build-prepared-images push-prepared-images refresh-manifest build-runtime-image build-static-image build-r2-uploader deploy-to-r2 require-r2-config save-static-image save-runtime-image \
 	run-remote-static stop-remote-static run-remote-images deploy-to-production verify-remote delete-local-tars remote-logs remote-logs-static remote-logs-images \
 	compare-subbreed-outputs breed-check-setup breed-check
@@ -47,6 +47,7 @@ help:
 	@echo "Available targets:"
 	@echo "  make check         - cargo check"
 	@echo "  make test          - cargo test"
+	@echo "  make coverage      - cargo llvm-cov: run the tests and write lcov.info (needs cargo-llvm-cov)"
 	@echo "  make headers       - verify public API and image response headers"
 	@echo "  make build         - cargo build"
 	@echo "  make build-release - cargo build --release"
@@ -97,6 +98,11 @@ check:
 
 test:
 	$(CARGO) test
+
+# Install once with: cargo install cargo-llvm-cov (it adds llvm-tools itself).
+coverage:
+	$(CARGO) llvm-cov --lcov --output-path lcov.info
+	$(CARGO) llvm-cov report --summary-only
 
 headers:
 	./tools/scripts/check_public_headers.sh
