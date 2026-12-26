@@ -24,3 +24,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+# Rewrites the build machine's absolute paths (the source folder, the Cargo
+# registry and the Rust toolchain) to short relative ones in panic messages
+# and other text in the binary, which strip does not remove. Needs Rust
+# 1.101 or later.
+trim-paths = "object"
