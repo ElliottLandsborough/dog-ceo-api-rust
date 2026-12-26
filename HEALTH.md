@@ -5,10 +5,13 @@ kept so it can be compared with later reports. It records what the logs
 show and does not recommend changes.
 
 - **Period:** 16 Dec 2026 14:22 UTC to 25 Dec 2026 16:37 UTC (about 9 days
-  and 2 hours).
-- **Source:** the load balancer's nginx access logs (combined format, with the
-  visitor's address from `X-Forwarded-For`), plus `/api/stats` from the API
-  itself.
+  and 2 hours), unless a section says otherwise. [The past
+  year](#the-past-year) and [Images](#images) cover longer.
+- **Sources:** the load balancer's nginx access logs (combined format, with the
+  visitor's address from `X-Forwarded-For`), `/api/stats` from the API itself,
+  and Cloudflare's analytics. Cloudflare sits in front of everything, so it
+  also sees the images and any request that never reached the server. For
+  17 to 24 Dec its estimate for dog.ceo is within 0.5% of the nginx logs.
 - **Scope:** the access log does not record the hostname, and the same nginx
   also serves troleum.org. Requests are told apart by path: `/api/breed…`,
   `/api/breeds…`, `/api/stats`, `/img/` and `/dog-api/` are dog.ceo. The
@@ -17,8 +20,8 @@ show and does not recommend changes.
   below.
 - **Privacy:** no IP addresses are published. Offending clients are identified
   by user agent, referring site or the path they request.
-- **How it was made:** [tools/log-analysis/](tools/log-analysis/) has the two
-  scripts. Run them on a later set of logs to produce comparable figures.
+- **How it was made:** [tools/log-analysis/](tools/log-analysis/) has the
+  scripts. Run them on a later set of data to produce comparable figures.
 
 ## Summary
 
@@ -32,6 +35,86 @@ show and does not recommend changes.
 | Server errors (5xx) | 196, all `502` |
 | Busiest minute | 3,783 requests (63 a second), 18 Dec 15:20 UTC |
 | Requests from the 13 busiest client IPs | 6,947,129 (44%) |
+
+## The past year
+
+From Cloudflare, 12 Dec 2025 to 25 Dec 2026 (379 days). These are exact counts
+for the API, the website and the images together: **1.47 billion requests** and
+**5.6 TB** of data. 88% of responses were JSON and 5% were images.
+
+| Month | Requests a day | Data a day | Visitors a day | 404s | 5xx |
+|---|---:|---:|---:|---:|---:|
+| Dec 2025 (from the 12th) | 2,162,720 | 11.1 GB | 20,243 | 3.7% | 0.2% |
+| Jan 2026 | 4,074,477 | 12.3 GB | 87,310 | 2.1% | 0.2% |
+| Feb | 4,165,172 | 11.5 GB | 171,738 | 1.7% | 0.2% |
+| Mar | 4,555,640 | 12.2 GB | 43,802 | 4.1% | 0.6% |
+| Apr | 4,905,979 | 12.4 GB | 32,206 | 3.9% | 0.3% |
+| May | 5,907,496 | 13.0 GB | 43,184 | 4.3% | 0.1% |
+| Jun | 5,472,592 | 13.0 GB | 43,079 | 3.4% | 1.7% |
+| Jul | 5,534,284 | 14.8 GB | 35,456 | 13.5% | 11.2% |
+| Aug | 4,726,489 | 11.4 GB | 29,636 | 4.6% | 0.01% |
+| Sep | 2,011,849 | 10.2 GB | 13,958 | 15.2% | 0.02% |
+| Oct | 1,712,513 | 11.3 GB | 15,517 | 3.0% | 0.03% |
+| Nov | 1,812,901 | 19.9 GB | 19,914 | 9.1% | 0.09% |
+| Dec (to the 25th) | 2,542,614 | 43.6 GB | 24,417 | 7.7% | 0.03% |
+
+Visitors are the different IP addresses Cloudflare saw each day.
+
+What stands out:
+
+- **31 Jan to 4 Feb:** a surge of requests from Russia, with over a million
+  visitors on 1 Feb.
+- **2 to 7 July:** an outage. Cloudflare could not get a valid answer from the
+  server for 17.6 million requests (error `520`), which was nearly all traffic
+  from 3 to 6 July. It is most of the year's server errors.
+- **10 to 14 July:** the busiest days of the year, up to 10.5 million requests
+  on 11 July. About half were 404s, nearly all answered from Cloudflare's cache.
+- **Mid to late August:** requests fell from about 6 million a day to about 2
+  million, and visitors from about 38,000 a day to about 14,000. The Philippines,
+  Brazil, Mexico and Indonesia fell most sharply, which looks like one popular
+  app no longer calling the API.
+- **November and December:** requests are rising again, and data sent has gone
+  from 11 GB a day in October to 44 GB, because more images are being loaded.
+
+### Where requests come from
+
+| Country | Whole period | | Country | December 2026 |
+|---|---:|---|---|---:|
+| United States | 23.9% | | United States | 55.5% |
+| Philippines | 9.4% | | China | 6.5% |
+| Brazil | 6.6% | | Brazil | 6.4% |
+| China | 4.8% | | Netherlands | 4.5% |
+| Netherlands | 3.0% | | Ireland | 3.7% |
+| Germany | 2.9% | | Norway | 3.3% |
+| Mexico | 2.3% | | Canada | 2.6% |
+| India | 2.3% | | Germany | 2.1% |
+
+## Images
+
+Images are served from images.dog.ceo by Cloudflare and never reach the API's
+server, so the logs behind the rest of this report do not include them. These
+are Cloudflare's estimates for 11 Nov to 25 Dec 2026 (45 days).
+
+| | |
+|---|---|
+| Requests | 30.9 million (about 690,000 a day) |
+| Data sent | 1.47 TB (the API and website sent 0.08 TB) |
+| Answered from Cloudflare's cache | 95% |
+| `200 OK` | 22.6 million (73%) |
+| `404 Not Found` | 8.1 million (26%) |
+
+Nearly all the 404s are for four images that do not exist:
+
+| Missing image | 404s | When |
+|---|---:|---|
+| `/breeds/germanshepherd/n02106662_10134.jpg` | 5,395,754 | 16 to 18 Nov and 1 to 8 Dec, nearly all from one browser version |
+| `/breeds/poodle-toy/Cookie.jpg` | 1,164,400 | Nearly all on 22 Nov. The file is `cookie.jpg`, and names are case sensitive |
+| `/breeds/bichon-frise/n02085782_1006.jpg` | 846,260 | 16 and 17 Nov |
+| `/breeds/bichon-frise/n02085620_199.jpg` | 239,320 | 14 Nov |
+
+The most requested image that does exist is
+`/breeds/dane-great/n02109047_8912.jpg`: 2.5 million requests, about 56,000 a
+day, and 186 GB, or 13% of all image data.
 
 ## Requests per day
 
@@ -218,6 +301,25 @@ automated test run repeatedly. Most came from one IPv6 address.
 
 Most were on `/api/breeds/image/random` (122) and `/api/breeds/list/all` (32).
 
+The logs only show requests that reached nginx. Cloudflare also counts those
+where it could not reach the server at all (errors `520` to `523`): about 1,000
+from 16 to 25 Dec, and about 42,400 from 11 Nov to 25 Dec, which is 0.06% of
+dog.ceo's requests. 36,960 of them were on 13 Nov.
+
+## Response times
+
+As Cloudflare sees them, from asking the server to getting its answer, for
+successful dog.ceo requests from 11 Nov to 25 Dec. Each figure is the average of
+the daily ones.
+
+| Median | 95th percentile | 99th percentile |
+|---:|---:|---:|
+| 97 ms | 265 ms | 462 ms |
+
+Nearly all of that is the network between Cloudflare and the server: the API
+itself answers about 99.9% of requests in under 0.1 ms (see
+[below](#apistats-the-next-day)).
+
 ## Clients that gave up (499)
 
 2,380 requests where the client closed the connection before the response.
@@ -341,3 +443,21 @@ The API's own figures at 25 Dec 16:22 UTC, five hours after a deploy.
 | `/breeds/list/all/random/{count}` | 3 | 200: 3 |
 | `/breed/corgi/pembroke/images/random` | 1 | 200: 1 |
 | (unmatched) | 2,330 | 404: 2,330 |
+
+## `/api/stats` the next day
+
+A reading at 26 Dec 13:55 UTC, on a newer version (0.1.3) that also shows
+response times and the reasons for 404s.
+
+| | |
+|---|---|
+| Uptime | 10h6m18s |
+| Memory | 15.1 MiB (peak 16.3 MiB) |
+| Requests | 606,237 (16.7 a second) |
+| Status codes | 200: 601,835, 404: 4,402 |
+| Answered in under 0.1 ms | 99.9% |
+| Slowest | under 5 ms |
+
+82% of the 404s (3,599) were unknown paths under `/breeds/image/`, the pattern
+the bot network uses. Another 454 (10%) were breed names that do not exist, of
+which 268 looked like `german/shepherd`.
