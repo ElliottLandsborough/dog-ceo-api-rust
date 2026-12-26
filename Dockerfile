@@ -30,6 +30,15 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
+# TEMPORARY: Cargo.toml's trim-paths needs Rust 1.101, but rust:trixie is
+# still Rust 1.100.1 until https://github.com/rust-lang/docker-rust/pull/309
+# is merged and published. This installs 1.101.0 (with the musl target the
+# build below uses) over it. Before the source files are copied, so Docker
+# caches it and only the first build pays for the download. Remove this step
+# once `docker run --rm rust:trixie cargo -V` shows 1.101 or later.
+RUN rustup toolchain install 1.101.0 --profile minimal --target x86_64-unknown-linux-musl && \
+    rustup default 1.101.0
+
 WORKDIR /app
 
 # Copy the Rust application source
