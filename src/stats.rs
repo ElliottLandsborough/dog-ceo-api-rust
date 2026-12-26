@@ -374,8 +374,14 @@ pub struct RecentTraffic {
 /// The bounds are deliberately wide: they are enough to see whether a route is
 /// fast, slow or very slow, while exact timings, which could hint at what the
 /// server did with a request (a cache hit, say), are never published.
-const LATENCY_BUCKETS: [(&str, u64); 6] = [
-    ("under_1ms", 1_000),
+///
+/// Almost every response takes well under a millisecond, so that range is
+/// split in three; with a single `under_1ms` bucket, every route showed the
+/// same median and p95 and only a tenfold slowdown would have shown up.
+const LATENCY_BUCKETS: [(&str, u64); 8] = [
+    ("under_100us", 100),
+    ("100us_to_250us", 250),
+    ("250us_to_1ms", 1_000),
     ("1_to_5ms", 5_000),
     ("5_to_25ms", 25_000),
     ("25_to_100ms", 100_000),
@@ -409,21 +415,24 @@ pub struct Latency {
     pub buckets: LatencyBuckets,
 }
 
-/// Responses per latency bucket. A struct, not a map, so the buckets appear
-/// fastest first in the JSON rather than sorted as text.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct LatencyBuckets {
-    pub under_1ms: u64,
-    #[serde(rename = "1_to_5ms")]
-    pub from_1_to_5ms: u64,
-    #[serde(rename = "5_to_25ms")]
-    pub from_5_to_25ms: u64,
-    #[serde(rename = "25_to_100ms")]
-    pub from_25_to_100ms: u64,
-    #[serde(rename = "100_to_500ms")]
-    pub from_100_to_500ms: u64,
-    #[serde(rename = "500ms_and_over")]
-    pub from_500ms: u64,
+/// Responses per latency bucket, in [`LATENCY_BUCKETS`] order.
+///
+/// Serialized as an object keyed by bucket label, written fastest first (a
+/// `BTreeMap` would sort the labels as text, putting "100_to_500ms" before
+/// "1_to_5ms"). The labels come only from `LATENCY_BUCKETS`, so adding or
+/// changing a bucket there is the only change needed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LatencyBuckets(pub [u64; LATENCY_BUCKETS.len()]);
+
+impl Serialize for LatencyBuckets {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(LATENCY_BUCKETS.len()))?;
+        for (&(label, _), count) in LATENCY_BUCKETS.iter().zip(&self.0) {
+            map.serialize_entry(label, count)?;
+        }
+        map.end()
+    }
 }
 
 impl Latency {
@@ -447,18 +456,10 @@ impl Latency {
             }
             LATENCY_BUCKETS[LATENCY_BUCKETS.len() - 1].0
         };
-        let [a, b, c, d, e, f] = counts;
         Some(Self {
             median: percentile(50),
             p95: percentile(95),
-            buckets: LatencyBuckets {
-                under_1ms: a,
-                from_1_to_5ms: b,
-                from_5_to_25ms: c,
-                from_25_to_100ms: d,
-                from_100_to_500ms: e,
-                from_500ms: f,
-            },
+            buckets: LatencyBuckets(counts),
         })
     }
 }
@@ -1082,23 +1083,28 @@ mod tests {
 
     #[test]
     fn latency_buckets_have_the_right_edges() {
+        let us = Duration::from_micros;
         let ms = Duration::from_millis;
         assert_eq!(latency_bucket(Duration::ZERO), 0);
-        assert_eq!(latency_bucket(Duration::from_micros(999)), 0);
-        assert_eq!(latency_bucket(ms(1)), 1);
-        assert_eq!(latency_bucket(ms(5)), 2);
-        assert_eq!(latency_bucket(ms(24)), 2);
-        assert_eq!(latency_bucket(ms(25)), 3);
-        assert_eq!(latency_bucket(ms(100)), 4);
-        assert_eq!(latency_bucket(ms(500)), 5);
-        assert_eq!(latency_bucket(Duration::from_secs(u64::MAX)), 5);
+        assert_eq!(latency_bucket(us(99)), 0);
+        assert_eq!(latency_bucket(us(100)), 1);
+        assert_eq!(latency_bucket(us(249)), 1);
+        assert_eq!(latency_bucket(us(250)), 2);
+        assert_eq!(latency_bucket(us(999)), 2);
+        assert_eq!(latency_bucket(ms(1)), 3);
+        assert_eq!(latency_bucket(ms(5)), 4);
+        assert_eq!(latency_bucket(ms(24)), 4);
+        assert_eq!(latency_bucket(ms(25)), 5);
+        assert_eq!(latency_bucket(ms(100)), 6);
+        assert_eq!(latency_bucket(ms(500)), 7);
+        assert_eq!(latency_bucket(Duration::from_secs(u64::MAX)), 7);
     }
 
     #[test]
     fn latency_reports_median_and_p95_buckets_per_route() {
         let stats = RequestStats::new(["/a", "/b"]);
-        // /a: 90 fast responses, 6 in 5-25ms and 4 very slow ones. The 50th
-        // is fast; the 95th falls in 5-25ms.
+        // /a: 90 responses under a millisecond, 6 in 5-25ms and 4 very slow
+        // ones. The 50th is in 250us-1ms; the 95th falls in 5-25ms.
         for _ in 0..90 {
             stats.record(Some("/a"), 200, None, Duration::from_micros(300));
         }
@@ -1114,16 +1120,9 @@ mod tests {
         assert_eq!(
             a.latency,
             Some(Latency {
-                median: "under_1ms",
+                median: "250us_to_1ms",
                 p95: "5_to_25ms",
-                buckets: LatencyBuckets {
-                    under_1ms: 90,
-                    from_1_to_5ms: 0,
-                    from_5_to_25ms: 6,
-                    from_25_to_100ms: 0,
-                    from_100_to_500ms: 0,
-                    from_500ms: 4,
-                },
+                buckets: LatencyBuckets([0, 0, 90, 0, 6, 0, 0, 4]),
             })
         );
         // No hits, no latency.
@@ -1135,20 +1134,23 @@ mod tests {
     #[test]
     fn latency_percentiles_use_the_nearest_rank() {
         // One response: it is both the median and the p95.
-        let one = Latency::from_counts([0, 0, 0, 1, 0, 0]).unwrap();
+        let one = Latency::from_counts([0, 0, 0, 0, 0, 1, 0, 0]).unwrap();
         assert_eq!((one.median, one.p95), ("25_to_100ms", "25_to_100ms"));
         // Two responses: the median is the first, the p95 the second.
-        let two = Latency::from_counts([1, 0, 0, 0, 0, 1]).unwrap();
-        assert_eq!((two.median, two.p95), ("under_1ms", "500ms_and_over"));
-        assert_eq!(Latency::from_counts([0; 6]), None);
+        let two = Latency::from_counts([1, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+        assert_eq!((two.median, two.p95), ("under_100us", "500ms_and_over"));
+        assert_eq!(Latency::from_counts([0; 8]), None);
     }
 
     #[test]
     fn latency_buckets_serialize_fastest_first() {
-        let latency = Latency::from_counts([1, 2, 3, 4, 5, 6]).unwrap();
+        let latency = Latency::from_counts([1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!(
             serde_json::to_string(&latency.buckets).unwrap(),
-            r#"{"under_1ms":1,"1_to_5ms":2,"5_to_25ms":3,"25_to_100ms":4,"100_to_500ms":5,"500ms_and_over":6}"#
+            concat!(
+                r#"{"under_100us":1,"100us_to_250us":2,"250us_to_1ms":3,"1_to_5ms":4,"#,
+                r#""5_to_25ms":5,"25_to_100ms":6,"100_to_500ms":7,"500ms_and_over":8}"#
+            )
         );
     }
 }

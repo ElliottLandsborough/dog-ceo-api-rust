@@ -3006,11 +3006,13 @@ mod tests {
             labels,
             [
                 "100_to_500ms",
+                "100us_to_250us",
                 "1_to_5ms",
+                "250us_to_1ms",
                 "25_to_100ms",
                 "500ms_and_over",
                 "5_to_25ms",
-                "under_1ms"
+                "under_100us"
             ]
         );
         assert_eq!(

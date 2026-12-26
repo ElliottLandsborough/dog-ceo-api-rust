@@ -150,15 +150,18 @@ everything else here they start from zero when the process restarts.
 
 Each entry in `endpoints` that has hits also has `latency`: how long that route
 took to answer, from the request reaching the router to the response being
-ready (server work only, not the network). Times are counted in six wide
-buckets, fastest first: `under_1ms`, `1_to_5ms`, `5_to_25ms`, `25_to_100ms`,
-`100_to_500ms` and `500ms_and_over`.
+ready (server work only, not the network). Times are counted in eight wide
+buckets, fastest first: `under_100us`, `100us_to_250us`, `250us_to_1ms`,
+`1_to_5ms`, `5_to_25ms`, `25_to_100ms`, `100_to_500ms` and `500ms_and_over`
+(`us` is microseconds). Nearly every response takes well under a
+millisecond, so that range is split in three to tell routes apart.
 
 ```json
 "latency": {
-  "median": "under_1ms",
-  "p95": "1_to_5ms",
-  "buckets": {"under_1ms": 9120, "1_to_5ms": 410, "5_to_25ms": 3, "25_to_100ms": 0, "100_to_500ms": 0, "500ms_and_over": 0}
+  "median": "under_100us",
+  "p95": "100us_to_250us",
+  "buckets": {"under_100us": 8840, "100us_to_250us": 512, "250us_to_1ms": 61, "1_to_5ms": 3,
+              "5_to_25ms": 0, "25_to_100ms": 0, "100_to_500ms": 0, "500ms_and_over": 0}
 }
 ```
 
